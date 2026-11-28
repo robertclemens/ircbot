@@ -271,6 +271,7 @@ bool chancfg_apply_c_line(bot_state_t *state, const char *data) {
   char name[MAX_CHAN];
   memcpy(name, f[0].p, f[0].len);
   name[f[0].len] = '\0';
+  field_unescape_inplace(name);
   chan_t *c = channel_find(state, name);
   if (!c) {
     if (!add)
@@ -300,7 +301,7 @@ bool chancfg_apply_c_line(bot_state_t *state, const char *data) {
 int chancfg_format_c_line(const chan_t *c, char *buf, size_t len) {
   if (c->cfg_ts <= 0)
     return 0;
-  int w = snprintf(buf, len, "C|%s|%s|%s|%s|%lld\n", c->name, c->cfg_modes,
+  int w = snprintf(buf, len, "C|%s|%s|%s|%s|%lld\n", field_esc_tmp(c->name), c->cfg_modes,
                    c->cfg_settings, c->cfg_active ? "add" : "del",
                    (long long)c->cfg_ts);
   return (w < 0 || (size_t)w >= len) ? -1 : w;
@@ -496,6 +497,9 @@ bool chancfg_apply_b_line(bot_state_t *state, const char *data) {
   memcpy(b.flags, f[3].p, f[3].len);
   memcpy(b.setter, f[4].p, f[4].len);
   memcpy(b.reason, f[5].p, f[5].len);
+  field_unescape_inplace(b.chan);
+  field_unescape_inplace(b.mask);
+  field_unescape_inplace(b.setter);
   b.expires = (time_t)expires;
   b.ts = (time_t)ts;
   b.active = add;
@@ -516,8 +520,9 @@ void chancfg_ban_mark_used(bot_state_t *state, const char *chan, const char *mas
 }
 
 int chancfg_format_b_line(const cfg_ban_t *b, char *buf, size_t len) {
-  int w = snprintf(buf, len, "B|%s|%s|%lld|%s|%s|%s|%s|%lld\n", b->chan,
-                   b->mask, (long long)b->expires, b->flags, b->setter,
+  int w = snprintf(buf, len, "B|%s|%s|%lld|%s|%s|%s|%s|%lld\n", field_esc_tmp(b->chan),
+                   field_esc_tmp(b->mask), (long long)b->expires, b->flags,
+                   field_esc_tmp(b->setter),
                    b->reason, b->active ? "add" : "del", (long long)b->ts);
   return (w < 0 || (size_t)w >= len) ? -1 : w;
 }
@@ -636,7 +641,7 @@ bool chancfg_local_c(bot_state_t *state, chan_t *c, const char *modes,
     return false;
   time_t ts = lww_next_ts(c->cfg_ts);
   char data[C_LINE_MAX + 2];
-  int w = snprintf(data, sizeof(data), "%s|%s|%s|add|%lld", c->name, modes,
+  int w = snprintf(data, sizeof(data), "%s|%s|%s|add|%lld", field_esc_tmp(c->name), modes,
                    settings, (long long)ts);
   if (w < 0 || (size_t)w >= sizeof(data) || !chancfg_apply_c_line(state, data))
     return false;

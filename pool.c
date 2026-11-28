@@ -194,11 +194,11 @@ static bool slot_same(const char *uuid_a, const char *dial_a, char *const *list_
   return dial_count(list_a, n_a, dial_a) == 1 && dial_count(list_b, n_b, dial_b) == 1;
 }
 
-/* A 2.5.3 bot's first start on 2.5.4 (and any hub-managed bot that has never
- * held a pool entry): it dials its own s| list until a hub sends S| lines,
- * so a hub it cannot reach never keeps it off IRC.  Any S| at all, a
- * tombstone included (an admin's server del ... force), ends it for good.
- * Legacy: 2.5.5 drops it with the s| purge. */
+/* A hub-managed bot that has never held a pool entry (a standalone bot just
+ * given +hub, a hand-made .cnf): it dials its own s| list until a hub sends
+ * S| lines, so a hub it cannot reach never keeps it off IRC (pool plan Q2).
+ * Any S| at all, a tombstone included (an admin's server del ... force),
+ * ends it for good. */
 bool pool_local_fallback(const bot_state_t *state) {
   return state->hub_count > 0 && state->pool_count == 0 && state->local_server_count > 0;
 }
@@ -216,7 +216,14 @@ void servers_rebuild(bot_state_t *state) {
   }
   /* The live link's slot: registered, or still dialing / registering (an R|
    * order can land then, and the slot must survive it). */
-  int live_old = ((state->status & S_CONNECTED) || state->server_fd >= 0) ? state->irc_server_idx : -1;
+  /* 2.5.5: irc_dialing too -- the non-blocking connect has no server_fd
+   * yet; a pool landing in that window (first start: local s| dial, then
+   * the hub's S| in the same second) left the link with no slot for good
+   * (nightly 2026-11-27, `servers` showed no '*', the hub counted it on no
+   * server). */
+  int live_old = ((state->status & S_CONNECTED) || state->server_fd >= 0 || irc_dialing(state))
+                     ? state->irc_server_idx
+                     : -1;
   /* A pending `jump <server>` names a slot: follow its server, not its index. */
   int jump_old = state->jump_slot1 - 1;
   if (jump_old >= old_n) jump_old = -1;
@@ -286,6 +293,11 @@ void servers_rebuild(bot_state_t *state) {
     snprintf(state->irc_link_entry, sizeof(state->irc_link_entry), "%s",
              state->dial_uuid[live_new]);
     link_send(state);
+    /* 2.5.5 A2: the NETWORK= check ran against the local slot, which has no
+     * entry to report on, so the hub never heard an `ok` and never learned
+     * the name.  Decide again for the entry (a check still running reports
+     * on it when it ends). */
+    if (state->net_check == 2 && (state->status & S_CONNECTED)) netcheck_recheck(state);
   }
 
   bool idle = state->hub_count > 0 && n == 0;
@@ -326,21 +338,37 @@ int pool_unlisted(const bot_state_t *state, const pool_entry_t **out, int max) {
 
 /* ---- migration and going hubless ------------------------------------- */
 
-void pool_after_hub_config(bot_state_t *state) {
-  /* pool_hub_seen, not pool_known: the cached pool proves nothing about this
-   * link, and a 2.5.3 hub would read an S| push as a phantom bot. */
-  if (!state->pool_hub_seen || state->pool_migrated || !state->hub_authenticated) return;
+/* 2.5.5 E1: a hub-managed bot whose offer went out (P|1) and that holds a
+ * live S| dials the pool only, so its s| lines are dead weight: drop them.
+ * Going hubless rebuilds s| from the pool (pool_go_hubless). */
+static void pool_purge_local(bot_state_t *state) {
+  if (state->hub_count == 0 || !state->pool_migrated || state->local_server_count == 0) return;
+  bool live = false;
+  for (int i = 0; i < state->pool_count && !live; i++) live = !state->pool[i].s.deleted;
+  if (!live) return;
+  int n = state->local_server_count;
+  for (int i = 0; i < n; i++) {
+    free(state->local_servers[i]);
+    state->local_servers[i] = NULL;
+  }
+  state->local_server_count = 0;
+  log_message(L_INFO, state, "[POOL] Dialing the hub's pool: dropped %d local server%s (s|)\n",
+              n, n == 1 ? "" : "s");
+  config_write_local_with_state_pass(state);
+}
+
+/* The local s| offer of a bot that has just met a pool hub (pool_hub_seen:
+ * an N| on this link): a standalone bot given +hub, or one back from being
+ * hubless.  Once per P|1.  Under opt 'h' the hub logs the hosts and takes
+ * none (2.5.5 A1, D6). */
+static bool pool_offer_local(bot_state_t *state) {
   state->pool_migrated = true;
   if (state->local_server_count == 0) {
     config_write_local_with_state_pass(state);
-    return;
+    return true;
   }
   /* Every local s| as an S| add stamped 0: it loses to anything a hub holds,
-   * a deleted server above all (plan D15); the hub stamps an unknown one.
-   * Offered under opt 'h' too: the hub takes a bot's migration once, for
-   * POOL_MIGRATE_WINDOW (irchub hub.h), so an opt-h net does not roll onto an
-   * empty pool.  The local s| lines stay (dormant) for a 2.5.3 failback;
-   * 2.5.5 purges them and ends the opt 'h' exception. */
+   * a deleted server above all (plan D15); the hub stamps an unknown one. */
   static char lines[MAX_SERVERS * POOL_S_LINE_MAX];
   size_t off = 0;
   int sent = 0;
@@ -349,7 +377,7 @@ void pool_after_hub_config(bot_state_t *state) {
     memset(&s, 0, sizeof(s));
     if (!pool_hostport_parse(state->local_servers[i], s.host, sizeof(s.host), &s.port) ||
         !pool_srv_uuid(POOL_DEFAULT_NET, s.host, s.port, s.uuid)) {
-      log_message(L_INFO, state, "[POOL] Local server '%s' is not a valid host[:port]; not migrated\n",
+      log_message(L_INFO, state, "[POOL] Local server '%s' is not a valid host[:port]; not offered\n",
                   state->local_servers[i]);
       continue;
     }
@@ -373,13 +401,22 @@ void pool_after_hub_config(bot_state_t *state) {
     }
     if (n == 0 || !hub_client_push_lines(state, lines + at, n)) {
       state->pool_migrated = false; /* the next config tries again */
-      return;
+      return false;
     }
     at += n;
   }
   log_message(L_INFO, state, "[POOL] Offered %d local server%s to the hub's pool\n", sent,
               sent == 1 ? "" : "s");
   config_write_local_with_state_pass(state);
+  return true;
+}
+
+void pool_after_hub_config(bot_state_t *state) {
+  /* pool_hub_seen, not pool_known: the cached pool proves nothing about this
+   * link. */
+  if (!state->pool_hub_seen || !state->hub_authenticated) return;
+  if (!state->pool_migrated && !pool_offer_local(state)) return;
+  pool_purge_local(state);
 }
 
 void pool_go_hubless(bot_state_t *state) {
@@ -572,12 +609,29 @@ void netcheck_arm(bot_state_t *state) {
 
 bool netcheck_passed(const bot_state_t *state) { return state->net_check == 2; }
 
+/* The server's own 004 name as a report field: a hostname's bytes only
+ * ([A-Za-z0-9.-_]), never a '|' or ',' that would shift the hub's fields
+ * (2.5.5 A3).  Anything else is sent empty (the hub shows the entry's host). */
+static bool server_name_ok(const char *s) {
+  if (!s || strlen(s) > 255) return false;
+  for (const char *p = s; *p; p++)
+    if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+          *p == '.' || *p == '-' || *p == '_'))
+      return false;
+  return true;
+}
+
 static void netcheck_report(bot_state_t *state, const char *kind) {
   const pool_entry_t *e = pool_entry_of_slot(state, state->irc_server_idx);
   if (!e) return; /* a local server or a jump: no pool entry to report on */
+  const char *srv = state->actual_server_name;
+  if (!server_name_ok(srv)) {
+    log_message(L_INFO, state, "[POOL] Server name '%.64s' is not a host name: reported "
+                "without it\n", srv);
+    srv = "";
+  }
   char payload[POOL_UUID_LEN + POOL_NET_NAME_MAX + 300];
-  snprintf(payload, sizeof(payload), "%s|%s|%s|%.255s", e->s.uuid, kind, state->isup.network,
-           state->actual_server_name);
+  snprintf(payload, sizeof(payload), "%s|%s|%s|%s", e->s.uuid, kind, state->isup.network, srv);
   hub_client_send_server_report(state, payload);
 }
 
@@ -669,6 +723,22 @@ void netproof_probe(bot_state_t *state, const char *from_nick, const char *nonce
   irc_printf(state, "WHOIS %s\r\n", from_nick);
 }
 
+void netproof_whois_user(bot_state_t *state, const char *nick, const char *user,
+                         const char *host) {
+  if (!nick || !user || !host) return;
+  for (int i = 0; i < NETPROOF_PEND; i++) {
+    if (!state->netprobe_pend[i].until ||
+        irc_casecmp(state->netprobe_pend[i].prober, nick) != 0)
+      continue;
+    char seen[MAX_MASK_LEN];
+    snprintf(seen, sizeof(seen), "%s@%s", user, host);
+    if (strlen(user) + strlen(host) + 1 >= sizeof(seen)) continue;
+    bool ok = true; /* one token, no control bytes: it goes into a ~B2 line */
+    for (const char *p = seen; *p && ok; p++) ok = (unsigned char)*p > 0x20 && *p != 0x7f;
+    if (ok) snprintf(state->netprobe_pend[i].seen, sizeof(state->netprobe_pend[i].seen), "%s", seen);
+  }
+}
+
 /* 312 RPL_WHOISSERVER: answer a pending probe with the server we see. */
 void netproof_whois_server(bot_state_t *state, const char *nick, const char *server) {
   if (!nick || !server) return;
@@ -676,14 +746,21 @@ void netproof_whois_server(bot_state_t *state, const char *nick, const char *ser
     if (!state->netprobe_pend[i].until ||
         irc_casecmp(state->netprobe_pend[i].prober, nick) != 0)
       continue;
-    bot_comms_send_command_irc(state, nick, "NETPROBE-OK %s %s", state->netprobe_pend[i].nonce,
-                               server);
+    /* 2.5.5 F1: our own server and the ident@host we see it on, so the
+     * prober (and its hub's log) can tell a relayed probe from a real one. */
+    bot_comms_send_command_irc(state, nick, "NETPROBE-OK %s %s %s %s",
+                               state->netprobe_pend[i].nonce, server,
+                               server_name_ok(state->actual_server_name)
+                                   ? state->actual_server_name : "?",
+                               state->netprobe_pend[i].seen[0] ? state->netprobe_pend[i].seen
+                                                               : "?");
     memset(&state->netprobe_pend[i], 0, sizeof(state->netprobe_pend[i]));
   }
 }
 
 /* A peer's answer: our own server, seen from a verified one, is the proof. */
-void netproof_ok(bot_state_t *state, const char *nonce, const char *server, const char *by) {
+void netproof_ok(bot_state_t *state, const char *nonce, const char *server, const char *by,
+                 const char *by_server, const char *seen) {
   if (state->net_check != 3 || !nonce_ok(nonce) || strcmp(nonce, state->netproof_nonce) != 0)
     return;
   if (!server || strcasecmp(server, state->actual_server_name) != 0) {
@@ -693,9 +770,12 @@ void netproof_ok(bot_state_t *state, const char *nonce, const char *server, cons
   }
   state->net_check = 2;
   state->netproof_nonce[0] = '\0';
-  log_message(L_INFO, state, "[POOL] %s says NETWORK=%s; linked to %s (proven by %s): using it\n",
-              state->actual_server_name, state->isup.network, state->pool_net.name, by);
+  log_message(L_INFO, state, "[POOL] %s says NETWORK=%s; linked to %s (proven by %s on %s, "
+              "who sees me as %s): using it\n",
+              state->actual_server_name, state->isup.network, state->pool_net.name, by,
+              by_server && by_server[0] ? by_server : "?", seen && seen[0] ? seen : "?");
   netcheck_report(state, "linked");
+  if (state->own_mask_held) hub_client_sync_hostmask(state);
 }
 
 static void netcheck_decide(bot_state_t *state) {
@@ -719,6 +799,7 @@ static void netcheck_decide(bot_state_t *state) {
      * learned is fine and says nothing (the hub would count "unverified" as
      * a strike against the entry). */
     if (net[0]) netcheck_report(state, "ok");
+    if (state->own_mask_held) hub_client_sync_hostmask(state);
     return;
   }
   /* The wrong network, or none named once one is known: prove the link
@@ -744,6 +825,8 @@ static void netcheck_hold(bot_state_t *state) {
   irc_printf(state, "QUIT :wrong network\r\n");
   irc_disconnect(state);
 }
+
+void netcheck_recheck(bot_state_t *state) { netcheck_decide(state); }
 
 void netcheck_end_of_motd(bot_state_t *state) {
   if (state->net_check == 1) netcheck_decide(state);

@@ -195,7 +195,7 @@ int access_format_uflag(const uflag_record_t *r, char *buf, size_t cap) {
 }
 
 int access_format_uchan(const uchan_record_t *r, char *buf, size_t cap) {
-  return snprintf(buf, cap, "uc|%s|%s|%s|%lld\n", r->uuid, r->chan,
+  return snprintf(buf, cap, "uc|%s|%s|%s|%lld\n", r->uuid, field_esc_tmp(r->chan),
                   r->is_active ? "add" : "del", (long long)r->timestamp);
 }
 
@@ -234,6 +234,7 @@ bool access_ingest(bot_state_t *state, char kind, const char *body, bool need_us
     ok = access_uflag_put(state, f[0], f[1], (time_t)atoll(f[2]));
   } else {
     if (n != 4 || (strcmp(f[2], "add") != 0 && strcmp(f[2], "del") != 0)) return false;
+    field_unescape_inplace(f[1]);
     ok = access_uchan_put(state, f[0], f[1], f[2][0] == 'a', (time_t)atoll(f[3]));
   }
   if (changed) *changed = ok;

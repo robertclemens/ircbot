@@ -369,6 +369,13 @@ void irc_disconnect(bot_state_t *state) {
   sendq_clear(state);
   isupport_reset(state);
   state->net_check = 0; /* the next link is checked afresh */
+  /* 2.5.5 F1: a mask this link never verified is not carried to the next
+   * (its own 352 says what the next server shows). */
+  if (state->own_mask_held) {
+    state->actual_hostname[0] = '\0';
+    state->actual_hostname_ts = 0;
+    state->own_mask_held = false;
+  }
   pool_link_note(state, "down", NULL);
   join_gate_irc_down(state);
   channel_list_reset_status(state);
@@ -566,6 +573,7 @@ static struct {
   struct addrinfo *res, *ai; /* the port's addresses, the next to try */
   struct sockaddr_storage vhost;
   int vhost_family;
+  int fam_skip, fam_ok; /* this port's addresses outside / in the vhost's family */
 } g_dial = {.fd = -1};
 
 static void dial_connected(bot_state_t *state);
@@ -592,8 +600,11 @@ static void dial_next(bot_state_t *state) {
     while (g_dial.ai) {
       struct addrinfo *p = g_dial.ai;
       g_dial.ai = p->ai_next;
-      if (g_dial.vhost_family != AF_UNSPEC && p->ai_family != g_dial.vhost_family)
+      if (g_dial.vhost_family != AF_UNSPEC && p->ai_family != g_dial.vhost_family) {
+        g_dial.fam_skip++;
         continue;
+      }
+      g_dial.fam_ok++;
       int sockfd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
       if (sockfd < 0) continue;
       if (g_dial.vhost_family != AF_UNSPEC) {
@@ -623,6 +634,13 @@ static void dial_next(bot_state_t *state) {
     }
     if (g_dial.res) freeaddrinfo(g_dial.res);
     g_dial.res = NULL;
+    /* 2.5.5 C6: a vhost of one family and a server with addresses only in
+     * the other would otherwise end the attempt with no word at all. */
+    if (g_dial.port_idx >= 0 && g_dial.fam_skip > 0 && g_dial.fam_ok == 0)
+      log_message(L_INFO, state, "[WARN] %s:%s has no %s address for VHOST %s: skipped\n",
+                  g_dial.host, g_dial.ports[g_dial.port_idx],
+                  g_dial.vhost_family == AF_INET6 ? "IPv6" : "IPv4", state->vhost);
+    g_dial.fam_skip = g_dial.fam_ok = 0;
     if (++g_dial.port_idx >= 3 || !g_dial.ports[g_dial.port_idx]) return;
     log_message(L_INFO, state, "[INFO] Attempting to connect to %s:%s...\n",
                 g_dial.host, g_dial.ports[g_dial.port_idx]);
@@ -779,6 +797,7 @@ void irc_connect(bot_state_t *state) {
 
   g_dial.port_idx = -1;
   g_dial.res = g_dial.ai = NULL;
+  g_dial.fam_skip = g_dial.fam_ok = 0;
   dial_next(state);
   if (!once) state->current_server_index++;
 }

@@ -74,7 +74,6 @@ static bool channel_handle_mode_change(bot_state_t *state, const char *channel,
           c->op_request_pending = false;
           c->op_request_retry_count = 0;
           log_message(L_INFO, state, "[INFO] I am now OP in %s\n", channel);
-          hub_client_grant_held_ops(state, c);
         } else {
           /* Deopped: re-read the channel before choosing a helper.  While
            * we held ops the roster was never refreshed, so peers that left
@@ -350,6 +349,13 @@ void parser_handle_line(bot_state_t *state, char *line) {
     strtok_r(params, " ", &saveptr_irc);
     char *rest = strtok_r(NULL, "", &saveptr_irc);
     netproof_ison(state, rest);
+  } else if (strcmp(command, "311") == 0) {
+    /* RPL_WHOISUSER "<me> <nick> <user> <host> * :real" -- a link proof's */
+    strtok_r(params, " ", &saveptr_irc);
+    char *wnick = strtok_r(NULL, " ", &saveptr_irc);
+    char *wuser = strtok_r(NULL, " ", &saveptr_irc);
+    char *whost = strtok_r(NULL, " ", &saveptr_irc);
+    netproof_whois_user(state, wnick, wuser, whost);
   } else if (strcmp(command, "312") == 0) {
     /* RPL_WHOISSERVER "<me> <nick> <server> :info" -- a link proof answer */
     strtok_r(params, " ", &saveptr_irc);
@@ -559,7 +565,6 @@ void parser_handle_line(bot_state_t *state, char *line) {
         c->op_request_pending = false;
         c->op_request_retry_count = 0;
         log_message(L_INFO, state, "[INFO] I am now OP in %s (seen in WHO)\n", c->name);
-        hub_client_grant_held_ops(state, c);
       }
     }
 
@@ -662,46 +667,20 @@ void parser_handle_line(bot_state_t *state, char *line) {
       c->op_request_pending = true;
 
       if (now - state->last_op_request_sent >= OP_REQUEST_MIN_INTERVAL) {
-        /* A 2.5.4 hub: the election picks a bot that can (linked, opped,
-         * +bitch) and answers ok / none / denied (chan_own_*).  An older
-         * hub: the named-helper request, with the same wait for a result. */
+        /* The hub's election picks a bot that can (linked, opped, +bitch)
+         * and answers ok / none / denied (chan_own_*). */
         bool sent_via_hub = chan_own_op_request(state, c);
-        if (sent_via_hub) {
+        if (sent_via_hub)
           log_message(L_INFO, state,
                       "[OP-REQ] Need ops in %s (%d trusted ops here): asked the hub's "
                       "election (attempt %d)\n",
                       c->name, helper_count, c->op_request_retry_count + 1);
-        } else {
-          log_message(L_DEBUG, state,
-                      "[OP-REQ] Looking up UUID for helper: nick=%s hostmask=%s\n",
-                      chosen_helper->nick, chosen_helper->hostmask);
-          /* the trusted entry that matched this helper (auth.c: an exact
-           * mask before a wildcard) names the bot to ask */
-          char uuid[64];
-          if (auth_is_trusted_bot(state, chosen_helper->hostmask, uuid, sizeof(uuid)) &&
-              uuid[0] && hub_client_bot_on_hub(state, uuid)) {
-            log_message(L_DEBUG, state, "[OP-REQ] Found UUID, trying hub request\n");
-            sent_via_hub = hub_client_request_op(state, uuid, c->name);
-            log_message(L_DEBUG, state,
-                        "[OP-REQ] hub_client_request_op returned: %d\n", sent_via_hub);
-            if (sent_via_hub) {
-              log_message(L_INFO, state,
-                          "[OP-REQ] Need ops in %s: asked %s through the hub (attempt %d)\n",
-                          c->name, chosen_helper->nick, c->op_request_retry_count + 1);
-              c->own_rid[OWN_REQ_OP][0] = '\0'; /* an older hub: no answer comes */
-              c->own_sent[OWN_REQ_OP] = now;
-            }
-          }
-        }
 
         // Fallback to PRIVMSG if hub unavailable
         if (!sent_via_hub) {
-          log_message(L_DEBUG, state,
-                      "[OP-REQ] Hub unavailable, no UUID match or helper on no hub; "
-                      "falling back to PRIVMSG\n");
           log_message(L_INFO, state, "[B2-FAILBACK] op for %s via %s (%s)\n", c->name,
                       chosen_helper->nick,
-                      state->hub_authenticated ? "helper on no hub" : "no hub");
+                      state->hub_authenticated ? "hub request not sent" : "no hub");
           bot_comms_send_to_host(state, chosen_helper->hostmask,
                                  chosen_helper->nick, "OPME %s", c->name);
         }

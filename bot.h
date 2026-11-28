@@ -17,6 +17,7 @@
 #include <time.h>
 
 #include "pool_rec.h"   /* N| / S| server pool records (shared with irchub) */
+#include "field_codec.h" /* '|' in nick / channel / mask fields (plan H3) */
 
 /* A non-blocking call with nothing to do.  POSIX lets EAGAIN and EWOULDBLOCK
  * differ; where they are one value (Linux) testing both trips -Wlogical-op. */
@@ -39,7 +40,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * way).  This is the version the bot reports in CMD_BOT_PRESENCE, and the
  * one every upgrade comparison is made against. */
 #ifndef BOT_VERSION
-#define BOT_VERSION "2.5.4"
+#define BOT_VERSION "2.5.5"
 #endif
 
 // Only edit this section
@@ -119,10 +120,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define UPGRADE_OPS_WAIT 180
 /* The staged new binary's -selftest must finish within this many seconds. */
 #define UPGRADE_SELFTEST_SECS 15
-/* The oldest upgrade target: anything below 2.5.3 cannot link with a 2.5.4
- * hub (MESH_MIN_VERSION 2.5.3), and below 2.5.0 cannot read this config or
+/* The oldest upgrade target: anything below 2.5.4 cannot link with a 2.5.5
+ * hub (MESH_MIN_VERSION 2.5.4), and below 2.5.0 cannot read this config or
  * pass file (PBKDF2 600k since 2.5.0). */
-#define UPGRADE_TARGET_MIN "2.5.3"
+#define UPGRADE_TARGET_MIN "2.5.4"
 /* Marker ops line capacity: channel names, space-separated. */
 #define UPGRADE_OPS_MAX 1024
 #define SALT_SIZE 16          // Modern standard: 128-bit entropy (matches hub)
@@ -248,8 +249,6 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define MAX_BUFFER                                                             \
   16384 // Size of RAW IRC message. Do not change (Matched to Hub size)
 #define MAX_NICK 10  // Max nick length 9 + NULL terminator = 10. Do not change
-#define OP_GRANT_HOLD_MAX 8   // OP_GRANTs held per channel until our own +o
-#define OP_GRANT_HOLD_SECS 15 // ...and for at most this long
 /* Other people's nicks (roster, flood tracking): the server's NICKLEN, which
  * is 30 and more on today's networks, not this bot's own 9-character limit. */
 #define MAX_MEMBER_NICK 32
@@ -472,10 +471,9 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
  * never reuse them. */
 #define CMD_ADMIN_OP_USER 0x31        // Op a user in a channel
 
-// Bot-to-Bot Op Commands (via Hub)
-#define CMD_OP_REQUEST 0x28 // Bot -> Hub: Request ops from another bot
-#define CMD_OP_GRANT 0x29   // Hub -> Bot: Grant ops to requesting bot
-#define CMD_OP_FAILED 0x2A  // Hub -> Bot: Op request failed
+/* 0x28-0x2A (CMD_OP_REQUEST / _GRANT / _FAILED, and hub to hub 0x33-0x35) were
+ * the pre-election op path; removed in 2.5.5 (the channel-request election
+ * does own op).  Never reuse the values.  Mirrors irchub/hub.h. */
 
 // Bot-to-Bot Relay Commands (via Hub)
 #define CMD_BOT_RELAY 0x50  // Bot -> Hub: relay encrypted bot command to target bot by UUID
@@ -504,28 +502,25 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
 #define CMD_CONFIG_DELTA   0x91 // Hub -> Bot: config text delta
 #define CFG_PULL_MIN_GAP   5    // seconds between two CMD_CONFIG_PULLs
 
-/* ---- Channel-access requests (unban / invite / key) ----------------------
+/* ---- Channel-access requests (op / unban / invite / key) -----------------
  * A bot locked out of a managed channel -- 474 banned, 473 invite-only, 475
- * bad key -- asks the mesh to let it back in.  Hub-side the request routes
- * exactly like CMD_OP_REQUEST: the hub stamps a request id, broadcasts the
- * action to its own bots, forwards it to its peers under the same id (dropped
- * on the second sighting), and routes any reply back down the fd the request
- * arrived on.  With no hub reachable the bot falls back to a sealed ~B2
- * PRIVMSG to one trusted bot at a time -- see bot_comms.c.
+ * bad key -- or not opped asks its hub with a request id; the hub's
+ * channel-request election picks one bot to act and answers the id
+ * (CMD_USER_CHAN_RESULT).  With no hub, or no answer, the bot falls back to a
+ * sealed ~B2 to one trusted bot at a time -- see bot_comms.c.
  *
  * The requester never supplies its own hostmask or nick: the hub fills both in
  * from the authenticated bot's own `h` and `n` records, so a bot cannot ask
  * for an unban of a mask that is not its own, nor have a third party invited.
- * Only `key` produces a reply.  Mirrors irchub/hub.h. */
-#define CMD_CHAN_REQUEST 0x59 // Bot -> Hub: kind|channel
-#define CMD_CHAN_ACTION  0x5A // Hub -> Bot: id|kind|chan|uuid|nick|hostmask
+ * Only `key` produces a CMD_CHAN_REPLY.  0x5A (CMD_CHAN_ACTION, the old blind
+ * fan-out) is gone in 2.5.5; never reuse it.  Mirrors irchub/hub.h. */
+#define CMD_CHAN_REQUEST 0x59 // Bot -> Hub: kind|channel|rid
 #define CMD_CHAN_REPLY   0x5B // Bot <-> Hub: id|kind|chan|status|data
 
 /* Channel-request election (irchub docs/plans/2026-10-07_chan_election_plan.md).
  * The hub asks whether we could do a channel request right now (PROBE; we
  * answer at once from our own state), then hands it to ONE bot that said yes
- * (DO), which reports back (DONE).  A hub that predates this never sends
- * PROBE and keeps using CMD_OP_GRANT / CMD_CHAN_ACTION.  Mirrors irchub/hub.h.
+ * (DO), which reports back (DONE).  Mirrors irchub/hub.h.
  *   PROBE      hub->bot  eid|kind|channel
  *   PROBE_ACK  bot->hub  eid|1| or eid|0|reason
  *   DO         hub->bot  eid|kind|channel|requester|nick|hostmask
@@ -1150,14 +1145,6 @@ struct chan_t {
   bool op_request_pending;
   time_t last_op_request_time;
   int op_request_retry_count;
-  /* OP_GRANTs that came in before our own +o (a channel just created, every
-   * bot joining at once): granted when the +o lands, dropped after
-   * OP_GRANT_HOLD_SECS.  Without it the asker waits out its 60 s timeout. */
-  struct {
-    char nick[MAX_MEMBER_NICK];
-    time_t at;
-  } op_grant_held[OP_GRANT_HOLD_MAX];
-  int op_grant_held_count;
   /* Channel-access chasing, one slot per chan_req_kind_t: a channel we are
    * both banned from and that is +i is chased on both counts independently. */
   time_t last_access_request[CHAN_REQ_KIND_COUNT];
@@ -1206,7 +1193,7 @@ struct chan_t {
   chan_t *next;
 };
 
-/* An unban we are servicing for another bot: raised when its CMD_CHAN_ACTION
+/* An unban we are servicing for another bot: raised when its CMD_CHAN_DO
  * (or ~B2 UNBAN) arrives, closed by 368 or by UNBAN_JOB_TTL.  The mask is the
  * requester's, as the hub resolved it; 367 entries are matched against it and
  * only matching bans come off. */
@@ -1267,6 +1254,11 @@ typedef struct {
   char addr[256];               /* "host:port" */
   unsigned char ed_pub[32];     /* hub's pinned Ed25519 public key */
   bool ed_pub_set;
+  /* The whole 64-byte public key (ed_pub || x_pub) when the bot was given the
+   * 88-char form: kept only so h| is written back in the form every hub tool
+   * prints.  The handshake uses ed_pub alone. */
+  unsigned char pub64[HUB_KEY_RAW_LEN];
+  bool pub64_set;
 } hub_entry_t;
 
 typedef enum {
@@ -1417,8 +1409,12 @@ struct bot_state {
   struct {
     char   nonce[NETPROOF_NONCE_HEX + 1];
     char   prober[MAX_NICK];  /* who asked, over IRC: the WHOIS target and the answer's */
+    char   seen[MAX_MASK_LEN]; /* its ident@host in our 311 (told back, 2.5.5 F1) */
     time_t until;
   } netprobe_pend[NETPROOF_PEND]; /* probes this bot answers for others */
+  /* 2.5.5 F1: our own mask is published (h| / delta) only once this link's
+   * NETWORK= check passed; one held before that goes out when it does. */
+  bool   own_mask_held;
   char actual_hostname[MAX_MASK_LEN];
   time_t actual_hostname_ts;
   /* The join gate (JOIN_GATE_*): this IRC session's state, and the hub's
@@ -2217,10 +2213,7 @@ void irc_dial_process(bot_state_t *state, const fd_set *rfds, const fd_set *wfds
 void irc_dial_tick(bot_state_t *state);
 bool irc_dialing(const bot_state_t *state);
 void irc_dial_abort(bot_state_t *state);
-void hub_client_grant_held_ops(bot_state_t *state, chan_t *c);
 bool hub_client_bot_on_hub(const bot_state_t *state, const char *uuid);
-bool hub_client_request_op(bot_state_t *state, const char *target_uuid,
-                           const char *channel);
 /* Ask the mesh to let us into `chan`: CMD_CHAN_REQUEST when a hub is up,
  * otherwise a sealed ~B2 to one trusted bot.  Rate-limited per chan+kind and
  * globally; returns true when a request actually left the bot. */
@@ -2308,8 +2301,13 @@ void netcheck_arm(bot_state_t *state);
 /* The pool changed (hub config): wrong-network holds go, list rebuilt. */
 void pool_changed(bot_state_t *state);
 void netcheck_end_of_motd(bot_state_t *state);
+/* Decide the NETWORK= check again (the live link just mapped to a pool entry). */
+void netcheck_recheck(bot_state_t *state);
 void netcheck_tick(bot_state_t *state);
 bool netcheck_passed(const bot_state_t *state);
+/* 311 RPL_WHOISUSER while answering a link probe: the prober's ident@host. */
+void netproof_whois_user(bot_state_t *state, const char *nick, const char *user,
+                         const char *host);
 /* hub_client.c: one CMD_SERVER_REPORT, if this hub link takes them. */
 bool hub_client_send_server_report(bot_state_t *state, const char *payload);
 bool hub_client_send_irc_link(bot_state_t *state, const char *payload);
@@ -2324,7 +2322,8 @@ bool pool_move_to_entry(bot_state_t *state, const char *entry);
 void netproof_ison(bot_state_t *state, char *nicks);
 void netproof_probe(bot_state_t *state, const char *from_nick, const char *nonce);
 void netproof_whois_server(bot_state_t *state, const char *nick, const char *server);
-void netproof_ok(bot_state_t *state, const char *nonce, const char *server, const char *by);
+void netproof_ok(bot_state_t *state, const char *nonce, const char *server, const char *by,
+                 const char *by_server, const char *seen);
 /* Hub-managed pick: the eligible slot with the lowest load per weight (its
  * HRW order breaks ties), skipping slots at their max unless all are; -1 if
  * every slot is held.  *soonest = the earliest hold to end. */
@@ -2363,14 +2362,15 @@ static inline bool opt_accepts(time_t in_ts, const char *in_flags,
          (in_ts == cur_ts && strcmp(in_flags, cur_flags) > 0);
 }
 
+/* 1..MAX_NICK-1 bytes as IRC shows it.  In records a '|' travels as %7C
+ * (field_codec.h, plan H3): at most 3 * (MAX_NICK - 1) bytes there, which
+ * every reader decodes before it lands in a MAX_NICK buffer. */
 static inline bool is_valid_bot_nick(const char *nick) {
-  return nick && strlen(nick) > 0 && strlen(nick) < MAX_NICK &&
-         strchr(nick, '|') == NULL;
+  return nick && nick[0] && strlen(nick) < MAX_NICK;
 }
 
-/* A nick every ircd accepts (RFC 2812): a letter or one of []\`_^{} first,
+/* A nick every ircd accepts (RFC 2812): a letter or one of []\`_^{}| first,
  * then letters, digits, those or '-', within is_valid_bot_nick's length.
- * '|' is an RFC special too but stays out: it is the record delimiter.
  * Checked wherever a bot's nick is set or changed (wizard, chnick, SETNICK);
  * a nick already in a config still loads. */
 static inline bool is_rfc_nick(const char *nick) {
@@ -2379,7 +2379,7 @@ static inline bool is_rfc_nick(const char *nick) {
   for (const char *p = nick; *p; p++) {
     unsigned char c = (unsigned char)*p;
     bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-    bool special = strchr("[]\\`_^{}", c) != NULL;
+    bool special = strchr("[]\\`_^{}|", c) != NULL;
     bool later = (c >= '0' && c <= '9') || c == '-';
     if (!letter && !special && !(later && p != nick))
       return false;

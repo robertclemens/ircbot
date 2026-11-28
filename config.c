@@ -96,6 +96,7 @@ bool config_parse_bot_line(const char *data, trusted_bot_t *out) {
   int nf = split_fields(data, f, fl, 5);
   if (nf < 4 || fl[0] == 0 || fl[0] >= sizeof(out->mask)) return false;
   memcpy(out->mask, f[0], fl[0]);
+  field_unescape_inplace(out->mask);
   if (fl[1] >= sizeof(out->uuid)) return false;
   memcpy(out->uuid, f[1], fl[1]);
   char b64[COMBINED_KEY_B64 + 1];
@@ -108,7 +109,7 @@ bool config_parse_bot_line(const char *data, trusted_bot_t *out) {
 /* Serialize one trusted bot as a full "b|...\n" line (new format). */
 int config_format_bot_line(const trusted_bot_t *tb, char *buf, size_t len) {
   char *pb = tb->has_pub ? base64_encode(tb->pub, HUB_KEY_RAW_LEN) : NULL;
-  int n = snprintf(buf, len, "b|%s|%s|%s|%lld\n", tb->mask, tb->uuid,
+  int n = snprintf(buf, len, "b|%s|%s|%s|%lld\n", field_esc_tmp(tb->mask), tb->uuid,
                    pb ? pb : "", (long long)tb->ts);
   free(pb);
   return n;
@@ -284,9 +285,14 @@ bool config_load(bot_state_t *state, const char *password,
       char *data = line + 2; // Skip "X|"
 
       switch (type) {
-      case 'n': // Nickname (bot-specific)
-        snprintf(state->target_nick, MAX_NICK, "%s", data);
-        break;
+      case 'n': { // Nickname (bot-specific): decoded before it is cut to MAX_NICK
+        char raw[3 * MAX_NICK];
+        snprintf(raw, sizeof(raw), "%s", data);
+        field_unescape_inplace(raw);
+        size_t nl = strnlen(raw, MAX_NICK - 1); /* a longer one is cut, as before */
+        memcpy(state->target_nick, raw, nl);
+        state->target_nick[nl] = '\0';
+      } break;
 
       case 's': // Server (bot-specific): the local list (servers_rebuild dials it)
         if (state->local_server_count < MAX_SERVERS) {
@@ -322,6 +328,7 @@ bool config_load(bot_state_t *state, const char *password,
           chan_key[0] = '\0';
         }
         ts = (time_t)ts_ll;
+        field_unescape_inplace(chan);
 
         if (parsed >= 2) { // Need at least chan, op (key can be empty)
           // If fallback matched 3 items (chan, op, ts) or first matched 4
@@ -378,6 +385,7 @@ bool config_load(bot_state_t *state, const char *password,
         memset(m, 0, sizeof(*m));
         memcpy(m->uuid, f[0], 36);
         memcpy(m->mask, f[1], fl[1]);
+        field_unescape_inplace(m->mask);
         m->is_active = (fl[2] == 3 && strncmp(f[2], "add", 3) == 0);
         m->last_used = (time_t)strtoll(f[3], NULL, 10);
         m->timestamp = (time_t)strtoll(f[4], NULL, 10);
@@ -462,6 +470,10 @@ bool config_load(bot_state_t *state, const char *password,
             if (dec && (dl == 32 || dl == HUB_KEY_RAW_LEN)) {
               memcpy(he->ed_pub, dec, 32);
               he->ed_pub_set = true;
+              if (dl == HUB_KEY_RAW_LEN) {
+                memcpy(he->pub64, dec, HUB_KEY_RAW_LEN);
+                he->pub64_set = true;
+              }
             } else {
               log_message(L_INFO, state,
                           "[CFG] Hub '%s' pubkey is not a valid Ed25519/"
@@ -666,7 +678,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
     }                                                           \
   } while (0)
 
-  CFG_WRITE("n|%s\n", state->target_nick);
+  CFG_WRITE("n|%s\n", field_esc_tmp(state->target_nick));
 
   for (int i = 0; i < state->local_server_count; i++)
     CFG_WRITE("s|%s\n", state->local_servers[i]);
@@ -684,7 +696,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
     if (c->timestamp == 0 && !c->is_managed)
       continue;
     CFG_WRITE("c|%s|%s|%s|%lld\n",
-              c->name, c->ckey, c->is_managed ? "add" : "del", (long long)c->timestamp);
+              field_esc_tmp(c->name), c->ckey, c->is_managed ? "add" : "del", (long long)c->timestamp);
   }
   /* K|: what this bot saw on IRC, after every c| it needs at load. */
   for (chan_t *c = state->chanlist; c != NULL; c = c->next) {
@@ -726,7 +738,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
   for (int i = 0; i < state->mask_record_count; i++) {
     const mask_record_t *m = &state->mask_records[i];
     CFG_WRITE("m|%s|%s|%s|%lld|%lld\n",
-              m->uuid, m->mask, m->is_active ? "add" : "del",
+              m->uuid, field_esc_tmp(m->mask), m->is_active ? "add" : "del",
               (long long)m->last_used, (long long)m->timestamp);
   }
 
@@ -764,11 +776,14 @@ static void config_write_file(const bot_state_t *state, const char *password) {
   if (state->vhost[0] != '\0')
     CFG_WRITE("v|%s\n", state->vhost);
 
-  /* Per-hub entries: h|<host:port>[|<pinned-pubkey-b64>]. The pinned key is
-   * the hub's 32-byte Ed25519 pubkey. */
+  /* Per-hub entries: h|<host:port>[|<pinned-pubkey-b64>]. The key is written
+   * as the 88-char public key when the bot was given it, else as the 44-char
+   * Ed25519 half (a line saved that way stays so until the hub is re-added). */
   for (int i = 0; i < state->hub_count; i++) {
     if (state->hubs[i].ed_pub_set) {
-      char *pb = base64_encode(state->hubs[i].ed_pub, 32);
+      char *pb = state->hubs[i].pub64_set
+                     ? base64_encode(state->hubs[i].pub64, HUB_KEY_RAW_LEN)
+                     : base64_encode(state->hubs[i].ed_pub, 32);
       if (pb) {
         CFG_WRITE("h|%s|%s\n", state->hubs[i].addr, pb);
         free(pb);

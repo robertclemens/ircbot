@@ -148,8 +148,10 @@ static void bots_tree_row(const bot_state_t *state, int i, bool *last_at,
   if (r->kind == 'h')
     snprintf(label, sizeof(label), "%s%s", r->name[0] ? r->name : "(hub)",
              r->online ? "" : " (unlinked)");
-  else
+  else {
     snprintf(label, sizeof(label), "%s", r->name[0] ? r->name : "(unnamed)");
+    field_unescape_inplace(label); /* a bot's nick travels escaped (plan H3) */
+  }
   snprintf(c->name, sizeof(c->name), "%s%s", prefix, label);
 
   /* Hubs carry a version too (HUB_VERSION, gossiped in the roster header);
@@ -1963,10 +1965,6 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         return;
       }
       if (!is_valid_bot_nick(arg2)) {
-        if (strchr(arg2, '|'))
-          irc_printf(state,
-              "PRIVMSG %s :Error: New nick cannot contain '|'.\r\n", nick);
-        else
           irc_printf(state,
               "PRIVMSG %s :Error: New nick too long (max %d chars).\r\n",
               nick, MAX_NICK - 1);
@@ -2608,9 +2606,11 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
             if (tm) strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%d %H:%M UTC", tm);
             else    snprintf(ts_buf, sizeof(ts_buf), "invalid");
           }
+          char nm[sizeof(r->name)];
+          snprintf(nm, sizeof(nm), "%s", r->name[0] ? r->name : "(unnamed)");
+          field_unescape_inplace(nm); /* a bot's nick travels escaped (plan H3) */
           int w = snprintf(offline + off, sizeof(offline) - off, "%s%s (%s)",
-                           off ? ", " : "",
-                           r->name[0] ? r->name : "(unnamed)", ts_buf);
+                           off ? ", " : "", nm, ts_buf);
           if (w < 0 || (size_t)w >= sizeof(offline) - off) { omitted++; continue; }
           off += (size_t)w;
           listed++;
@@ -2821,6 +2821,10 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       snprintf(he->addr, sizeof(he->addr), "%s", arg1);
       memcpy(he->ed_pub, dec, 32);
       he->ed_pub_set = true;
+      if (dec_len == HUB_KEY_RAW_LEN) {
+        memcpy(he->pub64, dec, HUB_KEY_RAW_LEN);
+        he->pub64_set = true;
+      }
       secure_wipe(dec, (size_t)dec_len);
       free(dec);
       state->hub_count++;
@@ -2859,7 +2863,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         }
 
         // Remove the hub from the list (shift entries down, wiping the key)
-        secure_wipe(state->hubs[found].ed_pub, sizeof(state->hubs[found].ed_pub));
+        secure_wipe(&state->hubs[found], sizeof(state->hubs[found]));
         for (int i = found; i < state->hub_count - 1; i++)
           state->hubs[i] = state->hubs[i + 1];
         state->hub_count--;

@@ -488,6 +488,15 @@ void hub_client_sync_hostmask(bot_state_t *state) {
   if (state->actual_hostname[0] == '\0') return;
   if (state->hub_count == 0 || state->hub_fd == -1 ||
       !state->hub_authenticated) return;
+  /* 2.5.5 F1: a server that has not passed the NETWORK= check could hand us
+   * any mask (a relay's), and the mesh would trust it for us. */
+  if (!netcheck_passed(state)) {
+    state->own_mask_held = true;
+    log_message(L_DEBUG, state, "[DEBUG] Hostmask %s held until the network check passes\n",
+                state->actual_hostname);
+    return;
+  }
+  state->own_mask_held = false;
   log_message(L_DEBUG, state, "[DEBUG] Syncing hostmask via delta: %s\n",
               state->actual_hostname);
   hub_client_push_delta(state, "h", state->actual_hostname,
@@ -800,13 +809,13 @@ void hub_client_send_activity(bot_state_t *state) {
     } else if (i < nu + nm) {
       const mask_record_t *m = &state->mask_records[i - nu];
       if (m->act_pending > 0)
-        w = snprintf(line, sizeof(line), "m|%s|%s|%lld\n", m->uuid, m->mask,
-                     (long long)m->act_pending);
+        w = snprintf(line, sizeof(line), "m|%s|%s|%lld\n", m->uuid,
+                     field_esc_tmp(m->mask), (long long)m->act_pending);
     } else if (i < total) {
       const cfg_ban_t *b = &state->cfg_bans[i - nu - nm];
       if (b->act_pending > 0)
-        w = snprintf(line, sizeof(line), "B|%s|%s|%lld\n", b->chan, b->mask,
-                     (long long)b->act_pending);
+        w = snprintf(line, sizeof(line), "B|%s|%s|%lld\n", field_esc_tmp(b->chan),
+                     field_esc_tmp(b->mask), (long long)b->act_pending);
     }
     if (w >= (int)sizeof(line)) w = 0;
     /* Flush when the chunk is full or at the end. */
@@ -1495,7 +1504,8 @@ static void hub_client_generate_config_payload(bot_state_t *state, char *buffer,
     log_message(L_DEBUG, state, "[HUB-PUSH] Channel %s: is_managed=%d op=%s ts=%ld\n",
                 c->name, c->is_managed, op, (long)c->timestamp);
     written = snprintf(buffer + offset, (size_t)(max_len - offset),
-                       "c|%s|%s|%d|%s|%ld\n", c->name, c->ckey, (int)c->modes, op,
+                       "c|%s|%s|%d|%s|%ld\n", field_esc_tmp(c->name), c->ckey,
+                       (int)c->modes, op,
                        (long)c->timestamp);
     if (written < 0 || written >= max_len - offset)
       break;
@@ -1544,9 +1554,15 @@ static void hub_client_generate_config_payload(bot_state_t *state, char *buffer,
 
   // Hostmask — use the timestamp captured when actual_hostname last changed;
   // never use time(NULL) here or every push looks like new data to the hub.
-  if (state->actual_hostname[0] != '\0' && state->actual_hostname_ts > 0) {
+  /* 2.5.5 F1: never before the NETWORK= check; a mask left out is held, so
+   * it goes out as a delta once the check passes (review I2). */
+  if (state->actual_hostname[0] != '\0' && state->actual_hostname_ts > 0 &&
+      !netcheck_passed(state))
+    state->own_mask_held = true;
+  if (state->actual_hostname[0] != '\0' && state->actual_hostname_ts > 0 &&
+      netcheck_passed(state)) {
     written = snprintf(buffer + offset, (size_t)(max_len - offset), "h|%s|%ld\n",
-                       state->actual_hostname, (long)state->actual_hostname_ts);
+                       field_esc_tmp(state->actual_hostname), (long)state->actual_hostname_ts);
     if (written > 0 && written < max_len - offset) {
       offset += written;
     }
@@ -1555,7 +1571,7 @@ static void hub_client_generate_config_payload(bot_state_t *state, char *buffer,
   // Nick — same stable-timestamp rule.
   if (state->current_nick[0] != '\0' && state->current_nick_ts > 0) {
     written = snprintf(buffer + offset, (size_t)(max_len - offset), "n|%s|%ld\n",
-                       state->current_nick, (long)state->current_nick_ts);
+                       field_esc_tmp(state->current_nick), (long)state->current_nick_ts);
     if (written > 0 && written < max_len - offset) {
       offset += written;
     }
@@ -1573,55 +1589,11 @@ static void hub_client_generate_config_payload(bot_state_t *state, char *buffer,
   buffer[offset] = '\0';
 }
 
-/* +bitch (D12) on CMD_OP_GRANT: the hub's op for a bot (OP_FORWARD) or an
- * old-style fan-out is refused for a nick that may not hold ops here, as
- * chan_elect_do refuses it.  A nick not in our roster is not vouched for
- * (fail closed). */
-static bool op_grant_bitch_refuses(bot_state_t *state, chan_t *c, const char *nick) {
-  if (!chancfg_get(state, c, CS_BITCH)) return false;
-  bool found = false;
-  bool auth = chan_member_authorised(state, c, nick, &found);
-  if (found && auth) return false;
-  log_message(L_INFO, state, "[HUB] Not granting ops to %s in %s: +bitch and %s\n",
-              nick, c->name, found ? "not authorised" : "not in my roster");
-  return true;
-}
-
-/**
- * Our own +o landed: grant the OP_GRANTs held while we had none, for nicks
- * still in the channel and not opped.  Older than OP_GRANT_HOLD_SECS: dropped.
- */
-void hub_client_grant_held_ops(bot_state_t *state, chan_t *c) {
-  time_t now = time(NULL);
-  for (int i = 0; i < c->op_grant_held_count; i++) {
-    if (now - c->op_grant_held[i].at > OP_GRANT_HOLD_SECS)
-      continue;
-    for (int k = 0; k < c->roster_count; k++) {
-      if (irc_casecmp(c->roster[k].nick, c->op_grant_held[i].nick) == 0) {
-        if (!c->roster[k].is_op &&
-            !op_grant_bitch_refuses(state, c, c->op_grant_held[i].nick)) {
-          log_message(L_INFO, state,
-                      "[HUB] Granting ops to %s in %s (held hub request)\n",
-                      c->op_grant_held[i].nick, c->name);
-          irc_printf(state, "MODE %s +o %s\r\n", c->name,
-                     c->op_grant_held[i].nick);
-        }
-        break;
-      }
-    }
-  }
-  c->op_grant_held_count = 0;
-}
-
-/**
- * Send an op request via hub to another bot
- * Returns true if request was sent via hub, false to fallback to PRIVMSG
- */
 /* Whether a frame for bot `uuid` can travel through the hub mesh: the bot
  * tree the hubs sent us shows that bot linked under a hub.  A bot shown
- * disconnected, or missing, cannot be reached that way (every hub drops an
- * OP_REQUEST or a relayed ~B2 for it as "not found locally"), so the caller
- * goes over IRC instead.  No tree yet: assume the hub can. */
+ * disconnected, or missing, cannot be reached that way (every hub drops a
+ * relayed ~B2 for it as "not found locally"), so the caller goes over IRC
+ * instead.  No tree yet: assume the hub can. */
 bool hub_client_bot_on_hub(const bot_state_t *state, const char *uuid) {
   if (!uuid || !uuid[0]) return false;
   if (state->bot_tree_count == 0) return true;
@@ -1630,29 +1602,6 @@ bool hub_client_bot_on_hub(const bot_state_t *state, const char *uuid) {
     if (strcmp(r->uuid, uuid) == 0) return r->kind == 'b';
   }
   return false;
-}
-
-bool hub_client_request_op(bot_state_t *state, const char *target_uuid,
-                           const char *channel) {
-  if (!state->hub_connected || !state->hub_authenticated ||
-      state->hub_fd == -1) {
-    return false; // Hub not available, use PRIVMSG fallback
-  }
-
-  // Don't request from ourselves
-  if (strcmp(target_uuid, state->bot_uuid) == 0) {
-    return false;
-  }
-
-  // Build payload: target_uuid|channel
-  char payload[256];
-  snprintf(payload, sizeof(payload), "%s|%s", target_uuid, channel);
-
-  log_message(L_INFO, state,
-              "[HUB] Requesting ops via hub: target=%s chan=%s\n",
-              bot_who(state, 'b', target_uuid), channel);
-
-  return hub_seal_frame(state, CMD_OP_REQUEST, payload, (int)strlen(payload));
 }
 
 /* Route a sealed bot command ("~B2 <b64>") to a specific bot by UUID via hub
@@ -1688,18 +1637,16 @@ bool hub_client_new_rid(char *out, size_t cap) {
   return true;
 }
 
-/* rid: "" = `kind|channel` (an older hub: it reads the channel with %s, so a
- * third field would become part of it); else `kind|channel|rid`, answered. */
+/* `kind|channel|rid`: every hub the mesh admits answers the rid (2.5.5: the
+ * 2-field form is gone).  No rid: nothing is sent. */
 bool hub_client_send_chan_request(bot_state_t *state, const char *kind,
                                   const char *channel, const char *rid) {
   if (!state->hub_connected || !state->hub_authenticated ||
-      state->hub_fd == -1)
+      state->hub_fd == -1 || !rid || !rid[0])
     return false;
 
   char payload[MAX_CHAN + 16 + USER_CHAN_RID_MAX + 2];
-  int pay_len = rid && rid[0]
-                    ? snprintf(payload, sizeof(payload), "%s|%s|%s", kind, channel, rid)
-                    : snprintf(payload, sizeof(payload), "%s|%s", kind, channel);
+  int pay_len = snprintf(payload, sizeof(payload), "%s|%s|%s", kind, field_esc_tmp(channel), rid);
   if (pay_len <= 0 || pay_len >= (int)sizeof(payload))
     return false;
   if (!hub_send_frame(state, CMD_CHAN_REQUEST, payload, pay_len))
@@ -1721,7 +1668,7 @@ bool hub_client_send_chan_reply(bot_state_t *state, const char *request_id,
 
   char payload[MAX_CHAN + MAX_KEY + 96];
   int pay_len = snprintf(payload, sizeof(payload), "%s|%s|%s|%s|%s", request_id,
-                         kind, channel, status, data ? data : "");
+                         kind, field_esc_tmp(channel), status, data ? data : "");
   bool ok = false;
   if (pay_len > 0 && pay_len < (int)sizeof(payload))
     ok = hub_send_frame(state, CMD_CHAN_REPLY, payload, pay_len);
@@ -1772,7 +1719,7 @@ void hub_client_push_admin_delta(bot_state_t *state) {
     } else if (i < nu + nm) {
       const mask_record_t *m = &state->mask_records[i - nu];
       w = snprintf(line, sizeof(line), "m|%s|%s|%s|%ld|%ld\n", m->uuid,
-                   m->mask, m->is_active ? "add" : "del", (long)m->last_used,
+                   field_esc_tmp(m->mask), m->is_active ? "add" : "del", (long)m->last_used,
                    (long)m->timestamp);
     } else if (i < nu + nm + nf) {
       w = access_format_uflag(&state->uflag_records[i - nu - nm], line, sizeof(line));
@@ -1941,7 +1888,7 @@ bool hub_client_chan_event(bot_state_t *state, const char *chan,
   slot->when = now;
 
   char out[MAX_CHAN + 16 + CHAN_EVENT_TARGET_MAX + CHAN_EVENT_DETAIL_MAX + 8];
-  int n = snprintf(out, sizeof(out), "%s|%s|%s|%s", chan, action, tgt, det);
+  int n = snprintf(out, sizeof(out), "%s|%s|%s|%s", field_esc_tmp(chan), action, tgt, det);
   if (n <= 0 || n >= (int)sizeof(out))
     return false;
   lim->window[lim->widx] = now;
@@ -1955,7 +1902,7 @@ bool hub_client_chan_event(bot_state_t *state, const char *chan,
     if (first == 0 || now - first >= CHAN_EVENT_WINDOW_SECS) {
       char sd[48];
       snprintf(sd, sizeof(sd), "%u events suppressed", lim->suppressed);
-      n = snprintf(out, sizeof(out), "%s|%s|*|%s", lim->sup_chan,
+      n = snprintf(out, sizeof(out), "%s|%s|*|%s", field_esc_tmp(lim->sup_chan),
                    lim->sup_action, sd);
       if (n > 0 && n < (int)sizeof(out)) {
         lim->window[lim->widx] = now;
@@ -2264,6 +2211,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
           }
         }
       }
+      if (parsed >= 3) field_unescape_inplace(chan);
 
       if (parsed >= 3) {
         bool is_add = (strcmp(op, "add") == 0);
@@ -2343,6 +2291,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
           long long last_used, ts;
           snprintf(uuid,   sizeof(uuid),   "%.*s",(int)(p1-data),data);
           snprintf(mask_s, sizeof(mask_s), "%.*s",(int)(p2-p1-1),p1+1);
+          field_unescape_inplace(mask_s);
           snprintf(act,    sizeof(act),    "%.*s",(int)(p3-p2-1),p2+1);
           last_used = atoll(p3+1); ts = atoll(p4+1);
           bool is_active = (strncmp(act,"add",3)==0);
@@ -2743,7 +2692,20 @@ static void chan_elect_do(bot_state_t *state, const char *payload) {
   char nick[CHAN_DO_NICK_MAX + 2] = "", mask[MAX_MASK_LEN] = "";
   int n = sscanf(payload, "%63[^|]|%15[^|]|%64[^|]|%63[^|]|%31[^|]|%255[^|\r\n]",
                  id, kind, chan, req, nick, mask);
-  /* A `mode` job carries no requester / nick: eid|mode|channel is enough. */
+  field_unescape_inplace(chan); /* names travel escaped (plan H3) */
+  field_unescape_inplace(nick);
+  field_unescape_inplace(mask);
+  /* A `mode` job carries no requester / nick: eid|mode|channel is enough.
+   * Any other job names who asked (ADMIN, a bot's or a user's uuid); an
+   * empty requester is refused by name, never run (2.5.5 D5). */
+  char req_f[64];
+  if (n == 3 && strcmp(kind, "mode") != 0 && wire_field(payload, 3, req_f, sizeof(req_f)) &&
+      !req_f[0]) {
+    log_message(L_INFO, state, "[CHANREQ] CHAN_DO %s for %s with no requester: refused\n", kind,
+                chan);
+    chan_done_send(state, id, false, "refused");
+    return;
+  }
   if (n < 3 || (n < 4 && strcmp(kind, "mode") != 0)) {
     log_message(L_INFO, state, "[CHANREQ] Malformed CHAN_DO\n");
     return;
@@ -2881,8 +2843,8 @@ bool hub_client_send_user_chan_request(bot_state_t *state, const char *kind, con
   char rid[USER_CHAN_RID_MAX + 1];
   if (!hub_client_new_rid(rid, sizeof(rid))) return false;
   char payload[MAX_BUFFER];
-  int n = snprintf(payload, sizeof(payload), "%s|%s|%s|%s|%s|%s", rid, kind, chan, user_uuid,
-                   nick, mask);
+  int n = snprintf(payload, sizeof(payload), "%s|%s|%s|%s|%s|%s", rid, kind, field_esc_tmp(chan),
+                   user_uuid, field_esc_tmp(nick), field_esc_tmp(mask));
   if (n <= 0 || n >= (int)sizeof(payload)) return false;
   /* the oldest slot goes if all are taken */
   user_chan_pending_t *slot = &state->user_chan_pending[0];
@@ -3066,106 +3028,6 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
     (void)payload; (void)payload_len;
     break;
 
-  case CMD_OP_GRANT: {
-    // Payload: requester_hostmask|channel
-    // Example: bot3!~ident@47.217.20.145|#ircbot
-    char hostmask[MAX_MASK_LEN];
-    char channel[MAX_CHAN];
-
-    if (sscanf(payload, "%255[^|]|%64s", hostmask, channel) == 2) {
-      /* Nick from the hostmask (nick!user@host).  One that does not fit is
-       * refused: cut to the buffer it named someone else, who got the +o. */
-      char nick[MAX_MEMBER_NICK];
-      char *bang = strchr(hostmask, '!');
-      size_t nick_len = bang ? (size_t)(bang - hostmask) : strlen(hostmask);
-      if (nick_len == 0 || nick_len >= sizeof(nick)) {
-        log_message(L_INFO, state, "[HUB] OP_GRANT nick does not fit — ignored\n");
-        break;
-      }
-      memcpy(nick, hostmask, nick_len);
-      nick[nick_len] = '\0';
-
-      // Check if we're in that channel and have ops
-      chan_t *c = channel_find(state, channel);
-      if (c && c->status == C_IN) {
-        if (op_grant_bitch_refuses(state, c, nick)) {
-          /* logged; not held either */
-        } else if (c->i_am_opped) {
-          log_message(L_INFO, state,
-                      "[HUB] Granting ops to %s in %s (hub request)\n", nick,
-                      channel);
-          irc_printf(state, "MODE %s +o %s\r\n", channel, nick);
-        } else {
-          /* Asked before our own +o arrived: hold it for that +o. */
-          time_t now = time(NULL);
-          int k = 0;
-          for (int i = 0; i < c->op_grant_held_count; i++)
-            if (now - c->op_grant_held[i].at <= OP_GRANT_HOLD_SECS &&
-                irc_casecmp(c->op_grant_held[i].nick, nick) != 0)
-              c->op_grant_held[k++] = c->op_grant_held[i];
-          c->op_grant_held_count = k;
-          if (k < OP_GRANT_HOLD_MAX) {
-            snprintf(c->op_grant_held[k].nick, sizeof(c->op_grant_held[k].nick), "%s", nick);
-            c->op_grant_held[k].at = now;
-            c->op_grant_held_count++;
-            log_message(L_INFO, state,
-                        "[HUB] Not opped in %s yet; holding the op for %s "
-                        "until I am\n",
-                        channel, nick);
-          } else {
-            log_message(L_INFO, state,
-                        "[HUB] Cannot grant ops to %s in %s - I'm not opped\n",
-                        nick, channel);
-          }
-        }
-      } else {
-        log_message(L_INFO, state,
-                    "[HUB] Cannot grant ops - not in channel %s\n", channel);
-      }
-    } else {
-      log_message(L_INFO, state, "[HUB] Invalid OP_GRANT payload\n");
-    }
-  } break;
-
-  case CMD_OP_FAILED:
-    log_message(L_INFO, state, "[HUB] Op request failed: %s\n", payload);
-    // Clear pending immediately so channel_manager retries in ~30 seconds
-    for (chan_t *c = state->chanlist; c != NULL; c = c->next) {
-      if (c->op_request_pending) {
-        c->op_request_pending = false;
-        c->last_op_request_time = time(NULL) - 30;
-      }
-      /* the old path (an older hub) said no: ask over IRC now */
-      if (c->own_sent[OWN_REQ_OP] && !c->own_rid[OWN_REQ_OP][0])
-        chan_own_failback(state, c, OWN_REQ_OP, "the hub's op request failed");
-    }
-    break;
-
-  case CMD_CHAN_ACTION:
-    /* id|kind|channel|requester_uuid|nick|hostmask — another bot is locked
-     * out of a channel and the hub is asking whoever can help.  Every field
-     * past the kind was filled in by the hub from its own records. */
-    if (payload && payload_len > 0) {
-      char a_id[64], a_kind[16], a_chan[MAX_CHAN], a_uuid[64];
-      char a_nick[MAX_MEMBER_NICK] = "", a_mask[MAX_MASK_LEN] = "";
-      int n = sscanf(payload, "%63[^|]|%15[^|]|%64[^|]|%63[^|]|%31[^|]|%255[^|]",
-                     a_id, a_kind, a_chan, a_uuid, a_nick, a_mask);
-      /* a nick that does not fit is refused, never cut to someone else's */
-      if (n >= 5 && !wire_field(payload, 4, a_nick, sizeof(a_nick))) n = 0;
-      if (n >= 4) {
-        chan_req_kind_t k = chan_req_kind_from_token(a_kind);
-        if (k < CHAN_REQ_KIND_COUNT)
-          chan_access_service(state, a_id, k, a_chan, a_uuid, a_nick, a_mask,
-                              NULL);
-        else
-          log_message(L_DEBUG, state,
-                      "[DEBUG] [CHANREQ] Unknown action kind '%s'\n", a_kind);
-      } else {
-        log_message(L_INFO, state, "[CHANREQ] Malformed CHAN_ACTION\n");
-      }
-    }
-    break;
-
   case CMD_CHAN_PROBE:
     /* eid|kind|channel — could we do this right now?  Answered at once from
      * our own channel state; the hub hands the action to one bot that said
@@ -3173,6 +3035,7 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
     if (payload && payload_len > 0) {
       char p_id[64], p_kind[16], p_chan[MAX_CHAN];
       if (sscanf(payload, "%63[^|]|%15[^|]|%64[^|\r\n]", p_id, p_kind, p_chan) == 3) {
+        field_unescape_inplace(p_chan);
         const char *why = chan_elect_cannot(state, p_kind, p_chan);
         char ack[160];
         int n = snprintf(ack, sizeof(ack), "%s|%d|%s", p_id, why ? 0 : 1,
@@ -3195,6 +3058,7 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
       char r_id[64], r_kind[16], r_chan[MAX_CHAN], r_status[16];
       if (sscanf(payload, "%63[^|]|%15[^|]|%64[^|]|%15[^|]", r_id, r_kind,
                  r_chan, r_status) == 4) {
+        field_unescape_inplace(r_chan);
         /* The data field is whatever follows the 4th '|', never re-split: a
          * channel key may legitimately contain one. */
         const char *data = "";
@@ -3346,6 +3210,12 @@ void hub_client_connect(bot_state_t *state) {
   *p = '\0';
   const char *host = hub_tmp;
   const char *port_str = p + 1;
+  /* 2.5.5 H4: "[v6]:port" -- getaddrinfo takes the address without brackets. */
+  size_t hl = strlen(hub_tmp);
+  if (hl >= 2 && hub_tmp[0] == '[' && hub_tmp[hl - 1] == ']') {
+    hub_tmp[hl - 1] = '\0';
+    host = hub_tmp + 1;
+  }
 
   /* Accept either a literal IP (v4/v6) or a DNS name here: getaddrinfo()
    * handles both, so there's no need to special-case inet_pton() first. */

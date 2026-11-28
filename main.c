@@ -157,7 +157,7 @@ static void state_destroy(bot_state_t *state) {
     free(state->local_servers[i]);
   /* hubs[] is an embedded array (no heap), but wipe the pinned key bytes. */
   for (int i = 0; i < state->hub_count; i++)
-    OPENSSL_cleanse(state->hubs[i].ed_pub, sizeof(state->hubs[i].ed_pub));
+    OPENSSL_cleanse(&state->hubs[i], sizeof(state->hubs[i]));
   channel_list_destroy(state);
   sendq_clear(state);
   chancfg_free(state);
@@ -585,12 +585,10 @@ static void run_config_wizard(void) {
         snprintf(state.current_nick, MAX_NICK, "%s", state.target_nick);
         break;
       }
-      if (strchr(state.target_nick, '|'))
-        cli_err("a nick cannot hold '|' (it delimits the records)");
-      else if (!is_valid_bot_nick(state.target_nick))
+      if (!is_valid_bot_nick(state.target_nick))
         cli_err("a nick is 1-%d characters", MAX_NICK - 1);
       else
-        cli_err("not an IRC nick: start with a letter or one of []\\`_^{}, then letters, "
+        cli_err("not an IRC nick: start with a letter or one of []\\`_^{}|, then letters, "
                 "digits, those or '-'");
     }
     cli_ask("ident", state.user, sizeof(state.user));
@@ -659,7 +657,7 @@ static void run_config_wizard(void) {
           cli_err("%s is already in the list: skipped", hub_addr);
         } else {
           /* Hub public key: the 88-char combined key every hub tool prints. */
-          unsigned char hub_pub[32];
+          unsigned char hub_pub[HUB_KEY_RAW_LEN];
           while (!hpub_valid) {
             cli_ask("public key", hub_pub_input, sizeof(hub_pub_input));
             size_t hp_len = strlen(hub_pub_input);
@@ -677,8 +675,8 @@ static void run_config_wizard(void) {
               continue;
             }
             /* First 32 bytes are the Ed25519 portion — what the bot verifies
-             * hub challenges against. */
-            memcpy(hub_pub, dec, 32);
+             * hub challenges against; the whole key is kept for h|. */
+            memcpy(hub_pub, dec, HUB_KEY_RAW_LEN);
             secure_wipe(dec, (size_t)dec_len);
             free(dec);
             hpub_valid = true;
@@ -689,6 +687,8 @@ static void run_config_wizard(void) {
           snprintf(he->addr, sizeof(he->addr), "%s", hub_addr);
           memcpy(he->ed_pub, hub_pub, 32);
           he->ed_pub_set = true;
+          memcpy(he->pub64, hub_pub, HUB_KEY_RAW_LEN);
+          he->pub64_set = true;
           secure_wipe(hub_pub, sizeof(hub_pub));
           size_t hk_len = strnlen(hub_pub_input, sizeof(hub_keys[0]) - 1); /* validated 88-char key */
           memcpy(hub_keys[state.hub_count], hub_pub_input, hk_len);
@@ -811,7 +811,7 @@ static void run_config_wizard(void) {
     if (!cli_ask_yes("write " CONFIG_FILE "?", true)) {
       cli_note("Starting over.");
       for (int i = 0; i < state.hub_count; i++)
-        OPENSSL_cleanse(state.hubs[i].ed_pub, sizeof(state.hubs[i].ed_pub));
+        OPENSSL_cleanse(&state.hubs[i], sizeof(state.hubs[i]));
       state.hub_count = 0;
     } else {
       break;

@@ -51,11 +51,12 @@ static size_t b2_aad(unsigned char *aad, size_t cap, const char *sender_uuid,
   return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
 }
 
-/* Open a ~B2 frame from `sender` and run it.  sender_nick is the PRIVMSG
- * source (NULL on the relay path): OPME ops that nick, so it is only
- * accepted over PRIVMSG, as before. */
+/* Open a ~B2 frame from `sender` and run it.  sender_nick / sender_mask are
+ * the PRIVMSG source and its nick!user@host (NULL on the relay path): OPME
+ * ops that nick, so it is only accepted over PRIVMSG, as before. */
 static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender,
-                                 const char *b64, const char *sender_nick) {
+                                 const char *b64, const char *sender_nick,
+                                 const char *sender_mask) {
   if (!sender->has_pub || sender->uuid[0] == '\0') {
     log_message(L_CMD, state,
                 "[BOT-COMM] ~B2 from %s dropped: no public key on file yet\n",
@@ -137,7 +138,8 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
         if (sender_nick) netproof_probe(state, sender_nick, bot_arg1);
       } else if (bot_command && bot_arg1 && strcasecmp(bot_command, "NETPROBE-OK") == 0) {
         char *srv = strtok_r(NULL, " ", &sp);
-        if (sender_nick) netproof_ok(state, bot_arg1, srv, sender_nick);
+        char *by_srv = strtok_r(NULL, " ", &sp), *seen = strtok_r(NULL, " ", &sp);
+        if (sender_nick) netproof_ok(state, bot_arg1, srv, sender_nick, by_srv, seen);
       } else if (bot_command && bot_arg1 && strcasecmp(bot_command, "OPME") == 0) {
         /* Only where we can: in the channel and opped (as OPUSER).  The
          * sender is a trusted bot, so +bitch does not apply to it. */
@@ -171,13 +173,17 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
             } else if (irc_casecmp(bot_arg2, snick) == 0) {
               /* the sender itself: its published mask, checked live */
               invite_check_start(state, "", bot_arg1, bot_arg2, sender->mask, "");
+            } else if (sender_nick && sender_mask && irc_casecmp(bot_arg2, sender_nick) == 0) {
+              /* the sender itself on a nick its stored mask does not name
+               * (a standalone pattern, an alt nick): the mask it messaged
+               * us from, checked live (2.5.5 D4) */
+              invite_check_start(state, "", bot_arg1, bot_arg2, sender_mask, "");
             } else {
-              /* a 2.5.3 sender's person invite (no mask): as before,
-               * unchecked -- 2.5.5 drops this form */
+              /* a third nick with no mask to check: never (2.5.5 D4) */
               log_message(L_INFO, state,
-                          "[BOT-COMMS] Inviting %s to %s (older bot's request, unchecked)\n",
-                          bot_arg2, bot_arg1);
-              irc_printf(state, "INVITE %s %s\r\n", bot_arg2, bot_arg1);
+                          "[BOT-COMMS] Not inviting %s to %s for %s: not the sender, "
+                          "and no mask to check\n",
+                          bot_arg2, bot_arg1, bot_who(state, 'b', sender->uuid));
             }
           }
         }
@@ -204,15 +210,10 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
                         bot_arg2, bot_arg1);
           }
         } else if (oc && oc->status == C_IN && oc->i_am_opped) {
-          /* a 2.5.3 sender (no mask): as before, +bitch only -- 2.5.5 drops
-           * this form */
-          bool found = false;
-          bool auth = chan_member_authorised(state, oc, bot_arg2, &found);
-          if (!chancfg_get(state, oc, CS_BITCH) || (found && auth)) {
-            log_message(L_INFO, state, "[BOT-COMMS] Opping %s in %s (bot req)\n", bot_arg2,
-                        bot_arg1);
-            irc_printf(state, "MODE %s +o %s\r\n", bot_arg1, bot_arg2);
-          }
+          /* no mask to check (the 2.5.3 form): never (2.5.5 D4) */
+          log_message(L_INFO, state,
+                      "[BOT-COMMS] Not opping %s in %s for %s: no mask to check\n", bot_arg2,
+                      bot_arg1, bot_who(state, 'b', sender->uuid));
         }
       } else if (bot_command && bot_arg1 &&
                  strcasecmp(bot_command, "UNBANUSER") == 0) {
@@ -224,7 +225,7 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
                               bot_arg2, NULL);
       } else if (bot_command && bot_arg1 &&
                  strcasecmp(bot_command, "UNBAN") == 0) {
-        /* Hubless counterpart of CMD_CHAN_ACTION unban.  The mask matched
+        /* Hubless counterpart of an elected (CMD_CHAN_DO) unban.  The mask matched
          * against the ban list is the sender's own b| record -- never
          * anything the sender put in the message -- so this cannot be used
          * to lift a ban on a third party. */
@@ -273,7 +274,7 @@ void bot_comms_process_payload(bot_state_t *state, const char *payload) {
                 bot_who(state, 'b', uuid));
     return;
   }
-  b2_open_and_dispatch(state, tb, bar + 5, NULL);
+  b2_open_and_dispatch(state, tb, bar + 5, NULL, NULL);
 }
 
 bool bot_comms_handle_privmsg(bot_state_t *state, const char *nick,
@@ -285,7 +286,7 @@ bool bot_comms_handle_privmsg(bot_state_t *state, const char *nick,
                 user_host);
     return true;
   }
-  b2_open_and_dispatch(state, tb, message + 4, nick);
+  b2_open_and_dispatch(state, tb, message + 4, nick, user_host);
   return true;
 }
 

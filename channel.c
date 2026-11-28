@@ -220,7 +220,7 @@ static const char *chan_state_token(bot_state_t *state, const chan_t *c, char *o
         break;
       }
     }
-    snprintf(out, cap, "%s%s", mark, c->name);
+    snprintf(out, cap, "%s%s", mark, field_esc_tmp(c->name));
     return out;
   }
   const char *why = !(state->status & S_AUTHED) ? "noirc"
@@ -228,7 +228,7 @@ static const char *chan_state_token(bot_state_t *state, const chan_t *c, char *o
                     : !join_gate_ready(state)    ? "gate"
                     : c->out_why[0]              ? c->out_why
                                                  : "joining";
-  snprintf(out, cap, "-%s:%s", c->name, why);
+  snprintf(out, cap, "-%s:%s", field_esc_tmp(c->name), why);
   return out;
 }
 
@@ -442,11 +442,11 @@ bool chan_access_request(bot_state_t *state, chan_t *chan,
   if (now - state->last_chan_request_sent < CHAN_REQUEST_MIN_INTERVAL)
     return false;
 
-  /* A 2.5.4 hub (it sent an N|) answers; an older one gets no third field. */
+  /* Every request carries a rid the hub answers (2.5.5 D1); a RAND failure
+   * sends nothing and the ~B2 failback runs. */
   char rid[USER_CHAN_RID_MAX + 1] = "";
-  if (state->pool_hub_seen && !hub_client_new_rid(rid, sizeof(rid))) rid[0] = '\0';
-  bool sent = hub_client_send_chan_request(state, chan_req_kind_token(kind),
-                                           chan->name, rid);
+  bool sent = hub_client_new_rid(rid, sizeof(rid)) &&
+              hub_client_send_chan_request(state, chan_req_kind_token(kind), chan->name, rid);
   if (sent) {
     snprintf(chan->own_rid[kind], sizeof(chan->own_rid[kind]), "%s", rid);
     chan->own_sent[kind] = now;
@@ -545,15 +545,13 @@ void chan_own_tick(bot_state_t *state) {
       }
       int wait = s == OWN_REQ_OP ? OWN_REQ_WAIT_OP : OWN_REQ_WAIT_CHAN;
       if (now - c->own_sent[s] < wait) continue;
-      chan_own_failback(state, c, s, c->own_rid[s][0] ? "no answer from the hub"
-                                                      : "no result through an older hub");
+      chan_own_failback(state, c, s, "no answer from the hub");
     }
 }
 
-/* Our own op through the hub's election (a 2.5.4 hub).  False: not sent
- * (no such hub link) -- the caller takes the older path. */
+/* Our own op through the hub's election.  False: not sent (no hub link, or
+ * no rid) -- the caller asks over IRC. */
 bool chan_own_op_request(bot_state_t *state, chan_t *c) {
-  if (!state->pool_hub_seen) return false;
   char rid[USER_CHAN_RID_MAX + 1];
   if (!hub_client_new_rid(rid, sizeof(rid))) return false;
   if (!hub_client_send_chan_request(state, "op", c->name, rid)) return false;
@@ -877,6 +875,7 @@ bool chan_learned_ingest(bot_state_t *state, const char *body) {
       goto out;
     }
   }
+  field_unescape_inplace(f[0]);
   long modes = strtol(f[2], &end, 10);
   if (end == f[2] || *end || modes < 0 || (modes & ~(long)(M_K | M_I))) goto out;
   long long ts = strtoll(f[3], &end, 10);
@@ -904,7 +903,7 @@ out:
 }
 
 int chan_format_l(const chan_t *c, char *buf, size_t cap) {
-  int w = snprintf(buf, cap, "K|%s|%s|%d|%ld\n", c->name, c->lkey, (int)c->modes,
+  int w = snprintf(buf, cap, "K|%s|%s|%d|%ld\n", field_esc_tmp(c->name), c->lkey, (int)c->modes,
                    (long)c->l_ts);
   return (w < 0 || (size_t)w >= cap) ? -1 : w;
 }
