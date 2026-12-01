@@ -562,6 +562,25 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
 /* 0x99 is CMD_CHAN_ELECT_END (hub <-> hub only). */
 #define CMD_BOT_CHAN_STATE 0x9A /* Bot -> Hub: its channels, one token each   */
 #define CMD_BOT_HUB_MOVE   0x9B /* Hub -> Bot: dial this pinned hub next (bot move) */
+/* 2.5.5 network id (irchub docs/plans/2026-11-28_network_id_plan.md).
+ * CMD_NET_ID "<hex>|<P|S>": the hub's network id, the first frame after the
+ * auth ACK.  The bot keeps it in W|<hex>|<P|S>|<ts> and names it in every
+ * full push as ni|<hex>|<P|S>.  Sealed and different: the link is dropped
+ * and that hub skipped for NETID_BOT_RETRY s.  CMD_PEER_NETID is hub-only. */
+#define CMD_PEER_NETID     0xA0
+#define CMD_NET_ID         0xA1
+/* CMD_NET_HELD "<addr>/<fp>,...": the hub holds this bot's config because
+ * its hub list names hubs the network does not know; "" = hold lifted. */
+#define CMD_NET_HELD       0xA2
+/* CMD_BOT_IRC_SRC "<ip>|-": the address this bot dials IRC from, its vhost
+ * (an IPv4/IPv6 literal) or "-" for none (the hub then takes the address
+ * the link comes from).  Bot -> 2.5.5 hub only: sent when CMD_NET_ID
+ * arrives, which a 2.5.4 hub never sends.  Volatile on the hub: maxperhost
+ * counts bots by it (irchub server order plan §12). */
+#define CMD_BOT_IRC_SRC    0xA4
+#define NETID_REFUSED_LOG  3600  /* s: "every hub refuses" warning interval */
+#define NETID_HEX_LEN      32
+#define NETID_BOT_RETRY    600
 #define POOL_DIAL_JITTER   6     /* no R| under an older hub: 0..5 s       */
 #define POOL_NO_ORDER_JITTER 30  /* s: a hub-managed bot with no R| order yet waits
                                   * 0..29 s before a dial, so siblings that start
@@ -1525,6 +1544,19 @@ struct bot_state {
   // Network options (opt| record, hub-pushed)
   char opt_flags[MAX_OPT_FLAGS + 1];
   time_t opt_flags_ts;
+  /* 2.5.5 network id (W| in the config): provisional ids follow the hub,
+   * a sealed one never changes.  hub_net_refused[i]: hubs[i] is in another
+   * network, not dialed before then (volatile). */
+  char   net_id[NETID_HEX_LEN + 1];
+  bool   net_sealed;
+  time_t net_id_ts;
+  time_t hub_net_refused[MAX_HUBS];
+  /* the id the last refusing hub named, and when "every hub refuses" was
+   * last logged (hourly, volatile) */
+  char   net_refused_id[NETID_HEX_LEN + 1];
+  time_t net_refused_logged;
+  /* CMD_NET_HELD: this link's hub holds our config (volatile) */
+  bool   net_held;
 
   // Hub Management
   char bot_uuid[64];
@@ -2293,6 +2325,10 @@ bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap)
 const pool_entry_t *pool_entry_of_slot(const bot_state_t *state, int slot);
 /* Pool entries the dial list leaves out (deleted excluded), for `servers`. */
 int pool_unlisted(const bot_state_t *state, const pool_entry_t **out, int max);
+/* A pool entry at host:port that this bot's R| order leaves out (2.5.5: the
+ * hubs keep the host under maxperhost there, or the order is not out yet):
+ * `jump` refuses it. */
+bool pool_entry_outside_order(const bot_state_t *state, const char *host, int port);
 /* Usable pool entries: live, state ok, in POOL_DEFAULT_NET. */
 int pool_eligible_count(const bot_state_t *state);
 /* The NETWORK= check (plan §5.4): armed at 001, decided at 376/422 or after
@@ -2356,6 +2392,14 @@ static inline bool lww_accepts(time_t in_ts, bool in_active, time_t cur_ts,
  * ">=" used to let whichever push arrived last win, so bots on different hubs
  * settled on different flags for the same stamp.  Mirrors irchub hub.h
  * hub_opt_accepts. */
+/* 32 lower-case hex: a network id (2.5.5). */
+static inline bool netid_valid(const char *hex) {
+  if (!hex || strlen(hex) != NETID_HEX_LEN) return false;
+  for (const char *p = hex; *p; p++)
+    if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) return false;
+  return true;
+}
+
 static inline bool opt_accepts(time_t in_ts, const char *in_flags,
                                time_t cur_ts, const char *cur_flags) {
   return in_ts > cur_ts ||

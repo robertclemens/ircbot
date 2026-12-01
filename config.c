@@ -485,6 +485,11 @@ bool config_load(bot_state_t *state, const char *password,
             snprintf(he->addr, sizeof(he->addr), "%s", data);
           }
           state->hub_count++;
+        } else {
+          log_message(L_INFO, state,
+                      "[CFG] Hub line '%.*s' dropped: at most %d hubs; remove one "
+                      "(-hub) to use it\n",
+                      (int)strcspn(data, "|"), data, MAX_HUBS);
         }
         break;
 
@@ -505,6 +510,19 @@ bool config_load(bot_state_t *state, const char *password,
         if (dec) { if (dec_len > 0) secure_wipe(dec, (size_t)dec_len); free(dec); }
         break;
       }
+
+      case 'W': { /* W|<hex>|<P|S>|<ts>: the network id (2.5.5) */
+        char hex[NETID_HEX_LEN + 2] = "", flag[4] = "";
+        long long ts = 0;
+        if (sscanf(data, "%33[^|]|%3[^|]|%lld", hex, flag, &ts) == 3 &&
+            netid_valid(hex) && (flag[0] == 'P' || flag[0] == 'S') && !flag[1]) {
+          /* netid_valid: exactly NETID_HEX_LEN hex (gcc 8 sees hex[34]) */
+          memcpy(state->net_id, hex, NETID_HEX_LEN);
+          state->net_id[NETID_HEX_LEN] = '\0';
+          state->net_sealed = flag[0] == 'S';
+          state->net_id_ts = (time_t)(ts > 0 ? ts : 0);
+        }
+      } break;
 
       case 'i': // Bot UUID (bot-specific)
         snprintf(state->bot_uuid, sizeof(state->bot_uuid), "%s", data);
@@ -807,6 +825,10 @@ static void config_write_file(const bot_state_t *state, const char *password) {
 
   if (state->admin_delta_pending)
     CFG_WRITE("D|1\n");
+
+  if (state->net_id[0])
+    CFG_WRITE("W|%s|%c|%lld\n", state->net_id, state->net_sealed ? 'S' : 'P',
+              (long long)state->net_id_ts);
 
 #undef CFG_WRITE
 

@@ -80,8 +80,11 @@ static void hub_dial_up(bot_state_t *state, int sockfd);
 /* Hubs that can be dialed (a pinned key): bit i = hubs[i]. */
 static unsigned hub_dialable(const bot_state_t *state) {
   unsigned m = 0;
+  time_t now = time(NULL);
   for (int i = 0; i < state->hub_count && i < MAX_HUBS; i++)
-    if (state->hubs[i].addr[0] && state->hubs[i].ed_pub_set) m |= 1u << i;
+    if (state->hubs[i].addr[0] && state->hubs[i].ed_pub_set &&
+        state->hub_net_refused[i] <= now) /* 2.5.5: not one in another network */
+      m |= 1u << i;
   return m;
 }
 
@@ -417,6 +420,7 @@ void hub_client_disconnect(bot_state_t *state) {
   state->hub_connected = false;
   state->hub_authenticated = false;
   state->hub_connecting = false;
+  state->net_held = false;      /* CMD_NET_HELD is this link's word only */
   state->pool_hub_seen = false; /* the next hub proves it keeps a pool afresh */
   join_gate_hub_down(state);     /* hm| is this link's word only */
   chan_state_hub_down(state);    /* the next hub link gets the list afresh */
@@ -1495,6 +1499,23 @@ static void hub_client_generate_config_payload(bot_state_t *state, char *buffer,
   int written;
   const bool hub_only = is_opt_set(state, OPT_HUB_ONLY_MUTATIONS);
 
+  /* 2.5.5: the network id this bot holds and the hubs it dials lead the
+   * push, so a push the hub splits carries them in its first frame (the hub
+   * checks both before it takes anything in). */
+  if (state->net_id[0]) {
+    written = snprintf(buffer + offset, (size_t)(max_len - offset), "ni|%s|%c\n",
+                       state->net_id, state->net_sealed ? 'S' : 'P');
+    if (written > 0 && written < max_len - offset) offset += written;
+  }
+  {
+    char hl[HL_VALUE_MAX + 8];
+    written = hub_client_hublist_line(state, hl, sizeof(hl));
+    if (written > 0 && written < max_len - offset) {
+      memcpy(buffer + offset, hl, (size_t)written);
+      offset += written;
+    }
+  }
+
   // Channels (c|: existence and the admin's key; none under opt 'h'), then
   // what this bot saw on IRC (K|, every opt: enforcement, D43).
   for (chan_t *c = state->chanlist; c != NULL && !hub_only; c = c->next) {
@@ -1573,15 +1594,6 @@ static void hub_client_generate_config_payload(bot_state_t *state, char *buffer,
     written = snprintf(buffer + offset, (size_t)(max_len - offset), "n|%s|%ld\n",
                        field_esc_tmp(state->current_nick), (long)state->current_nick_ts);
     if (written > 0 && written < max_len - offset) {
-      offset += written;
-    }
-  }
-
-  {
-    char hl[HL_VALUE_MAX + 8];
-    written = hub_client_hublist_line(state, hl, sizeof(hl));
-    if (written > 0 && written < max_len - offset) {
-      memcpy(buffer + offset, hl, (size_t)written);
       offset += written;
     }
   }
@@ -2506,6 +2518,11 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
         log_message(L_DEBUG, state, "[HUB-SYNC] Malformed %c| record ignored\n", type);
       else if (type == 'R' && (!knew || had != state->pool_order.gen)) {
         state->pool_dial_at = 0; /* its turn, not a wait drawn before it */
+        if (state->pool_order.n == 0)
+          log_message(L_INFO, state,
+                      "[POOL] Server order from the hub: unplaced, no server has room under "
+                      "maxperhost (gen %08x)\n", state->pool_order.gen);
+        else
         log_message(L_INFO, state,
                     "[POOL] Server order from the hub: %d server%s, first %s, slot %d of %d (gen %08x)\n",
                     state->pool_order.n, state->pool_order.n == 1 ? "" : "s",
@@ -2904,9 +2921,92 @@ void hub_client_user_chan_tick(bot_state_t *state) {
   }
 }
 
+/* CMD_NET_ID "<hex>|<P|S>" from the hub just authenticated (2.5.5).  A
+ * provisional id follows the hub; a sealed one never changes, and a hub
+ * naming another id is dropped and skipped for NETID_BOT_RETRY s.  It is the
+ * hub's first frame, so nothing of its config has been taken yet. */
+static void hub_client_send_irc_src(bot_state_t *state);
+
+static void hub_client_net_id(bot_state_t *state, const char *payload, int len) {
+  char hex[NETID_HEX_LEN + 1];
+  if (!payload || len != NETID_HEX_LEN + 2 || payload[NETID_HEX_LEN] != '|' ||
+      (payload[NETID_HEX_LEN + 1] != 'P' && payload[NETID_HEX_LEN + 1] != 'S'))
+    return;
+  memcpy(hex, payload, NETID_HEX_LEN);
+  hex[NETID_HEX_LEN] = '\0';
+  if (!netid_valid(hex)) return;
+  bool sealed = payload[NETID_HEX_LEN + 1] == 'S';
+  if (state->net_sealed && strcmp(hex, state->net_id) != 0) {
+    int i = state->hub_dial_idx;
+    log_message(L_INFO, state,
+                "[HUB] Hub %s is in network %.8s, this bot in %.8s: link dropped, "
+                "trying my other hubs\n",
+                state->current_hub[0] ? state->current_hub : "?", hex, state->net_id);
+    if (i >= 0 && i < MAX_HUBS) state->hub_net_refused[i] = time(NULL) + NETID_BOT_RETRY;
+    snprintf(state->net_refused_id, sizeof(state->net_refused_id), "%s", hex);
+    hub_client_disconnect(state);
+    return;
+  }
+  state->net_refused_logged = 0; /* a hub took us: the next all-refused round logs */
+  hub_client_send_irc_src(state);
+  if (strcmp(hex, state->net_id) == 0 && state->net_sealed == sealed) return;
+  if (strcmp(hex, state->net_id) != 0 || sealed)
+    log_message(L_INFO, state, "[HUB] Network id %.8s (%s)\n", hex,
+                sealed ? "sealed" : "provisional");
+  snprintf(state->net_id, sizeof(state->net_id), "%s", hex);
+  state->net_sealed = sealed;
+  state->net_id_ts = time(NULL);
+  config_write_local_with_state_pass(state);
+}
+
+/* CMD_BOT_IRC_SRC (2.5.5): the address this bot dials IRC from -- its vhost
+ * when it is a literal irc_connect binds (an invalid one is ignored there),
+ * else "-": the hub groups bots by it for maxperhost.  Only to a hub that
+ * sent CMD_NET_ID (2.5.5+). */
+static void hub_client_send_irc_src(bot_state_t *state) {
+  char src[sizeof(state->vhost)] = "-";
+  if (state->vhost[0] && strcasecmp(state->vhost, "NULL") != 0) {
+    unsigned char a[sizeof(struct in6_addr)];
+    if (inet_pton(AF_INET, state->vhost, a) == 1 || inet_pton(AF_INET6, state->vhost, a) == 1)
+      snprintf(src, sizeof(src), "%s", state->vhost);
+  }
+  if (state->hub_authenticated) hub_send_frame(state, CMD_BOT_IRC_SRC, src, (int)strlen(src));
+}
+
+/* CMD_NET_HELD from the linked hub (2.5.5): "<addr>/<fp>,..." = the hubs in
+ * our list the network does not know, so it holds our config; "" = lifted.
+ * Logged once per change. */
+static void hub_client_net_held(bot_state_t *state, const char *payload, int len) {
+  if (len < 0 || len > HL_VALUE_MAX) return;
+  for (int i = 0; i < len; i++)
+    if ((unsigned char)payload[i] < 0x20 || (unsigned char)payload[i] > 0x7e) return;
+  const char *hub = state->current_hub[0] ? state->current_hub : "?";
+  if (len == 0) {
+    if (state->net_held)
+      log_message(L_INFO, state, "[HUB] Hub %s lifted its hold on this bot's config\n", hub);
+    state->net_held = false;
+    return;
+  }
+  if (state->net_held) return;
+  state->net_held = true;
+  log_message(L_INFO, state,
+              "[HUB] Hub %s holds this bot's config: its hub list names %.*s, which "
+              "that network does not know -- remove it (-hub) or have an admin "
+              "hub add it\n",
+              hub, len, payload);
+}
+
 static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
                                 int payload_len) {
   switch (cmd) {
+  case CMD_NET_ID:
+    hub_client_net_id(state, payload, payload_len);
+    break;
+
+  case CMD_NET_HELD:
+    hub_client_net_held(state, payload ? payload : "", payload ? payload_len : 0);
+    break;
+
   case CMD_USER_CHAN_RESULT:
     if (payload && payload_len > 0) {
       payload[payload_len] = '\0';
@@ -3174,7 +3274,30 @@ void hub_client_connect(bot_state_t *state) {
   char hub_tmp[256];
   char hub_original[256]; // Save original hub string for later
   int hub_idx = hub_pick(state);
-  if (hub_idx < 0) hub_idx = rand() % state->hub_count; /* none keyed: says so below */
+  if (hub_idx < 0) {
+    /* 2.5.5: every keyed hub is in another network -- wait for the first
+     * skip to end instead of dialing one that refused us */
+    time_t soonest = 0;
+    for (int i = 0; i < state->hub_count && i < MAX_HUBS; i++)
+      if (state->hubs[i].ed_pub_set && state->hub_net_refused[i] > now &&
+          (!soonest || state->hub_net_refused[i] < soonest))
+        soonest = state->hub_net_refused[i];
+    if (soonest) {
+      if (!state->net_refused_logged || now - state->net_refused_logged >= NETID_REFUSED_LOG) {
+        state->net_refused_logged = now;
+        log_message(L_INFO, state,
+                    "[HUB] Every hub refuses this bot: they are in network %.8s, this bot "
+                    "in %.8s; fix its hub list (-hub) or re-create the bot on the right "
+                    "network\n",
+                    state->net_refused_id[0] ? state->net_refused_id : "?", state->net_id);
+      }
+      state->hub_connecting = false;
+      state->hub_retry_delay = (int)(soonest - now);
+      __sync_lock_release(&lock);
+      return;
+    }
+    hub_idx = rand() % state->hub_count; /* none keyed: says so below */
+  }
   state->hub_tried |= 1u << hub_idx;
   state->hub_dial_idx = hub_idx;
   state->hub_retry_delay = HUB_RECONNECT_DELAY; /* until the outcome says otherwise */

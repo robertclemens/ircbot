@@ -151,18 +151,21 @@ static int ranked_cmp(const void *a, const void *b) {
   return strcmp(x->e->s.uuid, y->e->s.uuid);
 }
 
-/* Eligible entries in this bot's dial order: the hubs' R| order first (a
- * higher score for an earlier place), then any entry the order does not name
- * yet (a server added since) in HRW order behind it. */
+/* Eligible entries in this bot's dial order: with an R| order from the hubs,
+ * the entries it names in its order and no others (2.5.5: the order keeps
+ * the host under maxperhost; a server added since waits for the next order,
+ * and an empty order leaves the bot off IRC); without one, every entry in
+ * HRW order. */
 static int pool_ranked(const bot_state_t *state, ranked_t *out, int max) {
   int n = 0;
   for (int i = 0; i < state->pool_count && n < max; i++) {
     const pool_entry_t *e = &state->pool[i];
     if (!entry_eligible(e)) continue;
-    out[n].e = e;
     int at = -1;
     for (int k = 0; state->pool_order_known && k < state->pool_order.n && at < 0; k++)
       if (strcmp(state->pool_order.ids[k], e->s.uuid) == 0) at = k;
+    if (state->pool_order_known && at < 0) continue;
+    out[n].e = e;
     out[n].score = at >= 0 ? UINT64_MAX - (uint64_t)at : hrw(state->bot_uuid, e->s.uuid) >> 1;
     n++;
   }
@@ -304,11 +307,17 @@ void servers_rebuild(bot_state_t *state) {
   if (idle && !state->pool_idle) {
     state->pool_idle_warned = 0;
     if (!(state->status & S_CONNECTED)) {
-      log_message(L_INFO, state,
-                  state->pool_known
-                      ? "[POOL] Network %s: no usable server, waiting for one\n"
-                      : "[POOL] Waiting for the hub's server pool before connecting to IRC\n",
-                  POOL_DEFAULT_NET);
+      if (state->pool_known && state->pool_order_known && state->pool_order.n == 0)
+        log_message(L_INFO, state,
+                    "[POOL] Network %s: unplaced -- every server has maxperhost bots from this "
+                    "host; off IRC until the hubs give an order\n",
+                    POOL_DEFAULT_NET);
+      else
+        log_message(L_INFO, state,
+                    state->pool_known
+                        ? "[POOL] Network %s: no usable server, waiting for one\n"
+                        : "[POOL] Waiting for the hub's server pool before connecting to IRC\n",
+                    POOL_DEFAULT_NET);
       state->pool_idle_warned = time(NULL);
     }
   } else if (!idle && state->pool_idle) {
@@ -324,6 +333,18 @@ const pool_entry_t *pool_entry_of_slot(const bot_state_t *state, int slot) {
   for (int i = 0; i < state->pool_count; i++)
     if (strcmp(state->pool[i].s.uuid, state->dial_uuid[slot]) == 0) return &state->pool[i];
   return NULL;
+}
+
+bool pool_entry_outside_order(const bot_state_t *state, const char *host, int port) {
+  if (!state->pool_order_known) return false;
+  for (int i = 0; i < state->pool_count; i++) {
+    const pool_entry_t *e = &state->pool[i];
+    if (e->s.deleted || e->s.port != port || strcasecmp(e->s.host, host) != 0) continue;
+    for (int k = 0; k < state->pool_order.n; k++)
+      if (strcmp(state->pool_order.ids[k], e->s.uuid) == 0) return false;
+    return true;
+  }
+  return false;
 }
 
 int pool_unlisted(const bot_state_t *state, const pool_entry_t **out, int max) {
@@ -922,6 +943,16 @@ bool pool_move_to_entry(bot_state_t *state, const char *entry) {
 bool pool_move_to_first(bot_state_t *state) {
   if (state->hub_count == 0 || !state->pool_order_known || !(state->status & S_CONNECTED))
     return false;
+  /* unplaced (2.5.5, an empty order): no server has room for this host under
+   * maxperhost; a forced rebalance takes the bot off IRC until a new order */
+  if (state->pool_order.n == 0) {
+    log_message(L_INFO, state,
+                "[POOL] Rebalance: unplaced under maxperhost, leaving IRC until a server has "
+                "room\n");
+    irc_printf(state, "QUIT :Leaving: server cap for this host\r\n");
+    irc_disconnect(state);
+    return true;
+  }
   int cur = state->irc_server_idx;
   const char *on = cur >= 0 && cur < state->server_count ? state->dial_uuid[cur] : "";
   /* the first entry of the order this bot can dial */

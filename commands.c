@@ -1480,8 +1480,15 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         }
         char jh[POOL_HOST_MAX + 1];
         int jp = 0;
-        if (target_idx == -1 && state->hub_count > 0 &&
-            pool_hostport_parse(arg1, jh, sizeof(jh), &jp)) {
+        bool jparsed = target_idx == -1 && state->hub_count > 0 &&
+                       pool_hostport_parse(arg1, jh, sizeof(jh), &jp);
+        if (jparsed && pool_entry_outside_order(state, jh, jp)) {
+          /* a pool server the hubs' order leaves out: maxperhost, or the
+           * order naming it is not here yet */
+          irc_printf(state, "PRIVMSG %s :Error: %s is not in my server order (maxperhost for "
+                            "this host, or a new server: try again in a few seconds).\r\n",
+                     nick, arg1);
+        } else if (jparsed) {
           /* Hub-managed: an operator override to a host outside the pool,
            * dialed once and not added to it (plan §5.6). */
           snprintf(state->jump_once, sizeof(state->jump_once), "%s", arg1);
