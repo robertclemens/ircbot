@@ -727,6 +727,7 @@ void irc_connect(bot_state_t *state) {
     }
     return; /* everything held; irc_pick_server logged why */
   }
+  pool_dial_why(state, pick, once, jumped, attempt_now);
   state->irc_attempt_ok = false; /* set again by 001 */
   if (!once) state->current_server_index = pick;
   state->irc_server_idx = pick;

@@ -422,6 +422,7 @@ void hub_client_disconnect(bot_state_t *state) {
   state->hub_connecting = false;
   state->net_held = false;      /* CMD_NET_HELD is this link's word only */
   state->pool_hub_seen = false; /* the next hub proves it keeps a pool afresh */
+  state->hub_netid_seen = false; /* ...and that it is 2.5.5+ (CMD_NET_ID) */
   join_gate_hub_down(state);     /* hm| is this link's word only */
   chan_state_hub_down(state);    /* the next hub link gets the list afresh */
   state->irc_link_sent[0] = '\0'; /* ...and gets the IRC link state again */
@@ -2948,6 +2949,7 @@ static void hub_client_net_id(bot_state_t *state, const char *payload, int len) 
     return;
   }
   state->net_refused_logged = 0; /* a hub took us: the next all-refused round logs */
+  state->hub_netid_seen = true;   /* a 2.5.5+ hub: IRC_LINK field 5, IRC_SRC */
   hub_client_send_irc_src(state);
   if (strcmp(hex, state->net_id) == 0 && state->net_sealed == sealed) return;
   if (strcmp(hex, state->net_id) != 0 || sealed)

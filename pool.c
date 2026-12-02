@@ -289,6 +289,20 @@ void servers_rebuild(bot_state_t *state) {
   state->irc_server_idx = live_new;
   state->current_server_index = live_new >= 0 ? live_new + 1 : 0;
   state->jump_slot1 = jump_new + 1; /* 0 when its server is gone */
+  /* 2.5.5: why an up link is off the first server (CMD_BOT_IRC_LINK field
+   * 5).  On it now: nothing.  A new first while up (an order recomputed
+   * under a connected bot, which never moves on its own): "order". */
+  if (strcmp(state->irc_link, "up") == 0 && (state->status & S_CONNECTED)) {
+    char was[IRC_LINK_WHY_MAX + 1];
+    snprintf(was, sizeof(was), "%s", state->irc_link_why);
+    const char *old_first = old_n > 0 ? old_uuid[0] : "";
+    const char *new_first = n > 0 ? state->dial_uuid[0] : "";
+    if (live_new == 0)
+      state->irc_link_why[0] = '\0';
+    else if (strcmp(old_first, new_first) != 0 || (live_old == 0 && live_new != 0))
+      snprintf(state->irc_link_why, sizeof(state->irc_link_why), "order");
+    if (strcmp(was, state->irc_link_why) != 0) link_send(state);
+  }
   /* A local slot matched to its pool entry: the hub learns which entry the
    * link is on (it was told "-" at the dial). */
   if (live_new >= 0 && state->dial_uuid[live_new][0] &&
@@ -335,23 +349,37 @@ const pool_entry_t *pool_entry_of_slot(const bot_state_t *state, int slot) {
   return NULL;
 }
 
-bool pool_entry_outside_order(const bot_state_t *state, const char *host, int port) {
+/* An entry this bot's R| order leaves out (2.5.5: maxperhost, or a server
+ * added since the last order): never dialed, listed by `servers`. */
+static bool entry_out_of_order(const bot_state_t *state, const pool_entry_t *e) {
   if (!state->pool_order_known) return false;
+  for (int k = 0; k < state->pool_order.n; k++)
+    if (strcmp(state->pool_order.ids[k], e->s.uuid) == 0) return false;
+  return true;
+}
+
+bool pool_entry_outside_order(const bot_state_t *state, const char *host, int port) {
   for (int i = 0; i < state->pool_count; i++) {
     const pool_entry_t *e = &state->pool[i];
-    if (e->s.deleted || e->s.port != port || strcasecmp(e->s.host, host) != 0) continue;
-    for (int k = 0; k < state->pool_order.n; k++)
-      if (strcmp(state->pool_order.ids[k], e->s.uuid) == 0) return false;
-    return true;
+    /* port 0: `jump <host>` with no port -- any entry on that host the
+     * order leaves out refuses it, whatever the pool's entry order */
+    if (e->s.deleted || (port && e->s.port != port) || strcasecmp(e->s.host, host) != 0)
+      continue;
+    if (entry_out_of_order(state, e)) return true;
   }
   return false;
 }
 
+bool pool_entry_eligible(const pool_entry_t *e) { return entry_eligible(e); }
+
+/* Pool entries the dial list leaves out (deleted excluded), for `servers`:
+ * ineligible ones, and eligible ones outside this bot's R| order. */
 int pool_unlisted(const bot_state_t *state, const pool_entry_t **out, int max) {
   int n = 0;
   for (int i = 0; i < state->pool_count && n < max; i++) {
     const pool_entry_t *e = &state->pool[i];
-    if (e->s.deleted || entry_eligible(e)) continue;
+    if (e->s.deleted) continue;
+    if (entry_eligible(e) && !entry_out_of_order(state, e)) continue;
     out[n++] = e;
   }
   return n;
@@ -870,9 +898,16 @@ static void link_send(bot_state_t *state) {
   char payload[sizeof(((bot_state_t *)0)->irc_link_sent)];
   /* 4th field: the server's 005 NETWORK= (bot show), "-" until it is in;
    * a hub reading three fields stops before it. */
-  snprintf(payload, sizeof(payload), "%s|%s|%s|%s", POOL_DEFAULT_NET,
+  /* 5th field (2.5.5): why an up link is off the order's first.  Only to
+   * a 2.5.5+ hub (it sent CMD_NET_ID): a 2.5.4 hub splits four fields and
+   * would read "<network>|<why>" as a bad NETWORK=. */
+  const char *why = strcmp(state->irc_link, "up") == 0 && state->irc_link_why[0]
+                        ? state->irc_link_why
+                        : "-";
+  snprintf(payload, sizeof(payload), "%s|%s|%s|%s%s%s", POOL_DEFAULT_NET,
            state->irc_link_entry[0] ? state->irc_link_entry : "-", state->irc_link,
-           state->isup.network[0] ? state->isup.network : "-");
+           state->isup.network[0] ? state->isup.network : "-",
+           state->hub_netid_seen ? "|" : "", state->hub_netid_seen ? why : "");
   if (strcmp(payload, state->irc_link_sent) == 0) return;
   if (hub_client_send_irc_link(state, payload))
     snprintf(state->irc_link_sent, sizeof(state->irc_link_sent), "%s", payload);
@@ -880,6 +915,10 @@ static void link_send(bot_state_t *state) {
 
 void pool_link_note(bot_state_t *state, const char *link, const char *entry) {
   snprintf(state->irc_link, sizeof(state->irc_link), "%s", link);
+  if (strcmp(link, "up") == 0)
+    snprintf(state->irc_link_why, sizeof(state->irc_link_why), "%s", state->dial_why);
+  else
+    state->irc_link_why[0] = '\0';
   if (entry) snprintf(state->irc_link_entry, sizeof(state->irc_link_entry), "%s", entry);
   link_send(state);
 }
@@ -916,6 +955,33 @@ int pool_pick_slot(bot_state_t *state, time_t now, time_t *soonest) {
   return lagging;
 }
 
+/* Why this dial is not slot 0, the first server of the order (2.5.5,
+ * CMD_BOT_IRC_LINK field 5): an operator's jump or a bot move, else what
+ * held slot 0 at the pick.  "" = slot 0, or no order to be off. */
+void pool_dial_why(bot_state_t *state, int pick, bool once, int jumped, time_t now) {
+  const char *w = "";
+  if (once || jumped >= 0) {
+    w = once || !state->jump_why ? "jump" : state->jump_why;
+    if (!once && jumped == 0) w = ""; /* moved or jumped onto the first */
+  } else if (pick > 0 && state->hub_count > 0 && state->pool_order_known) {
+    const server_block_t *b = &state->server_blocks[0];
+    int gap = state->pool_order.gap;
+    if (b->kind == SB_BANNED_PERM || ((b->kind == SB_BANNED || b->kind == SB_BANNED_TEMP) &&
+                                      b->until > now))
+      w = "banned";
+    else if (b->kind == SB_THROTTLED && b->until > now)
+      w = "throttled";
+    else if (b->kind == SB_WRONG_NET && b->until > now)
+      w = "wrongnet";
+    else if (gap > 0 && b->last_dial && now - b->last_dial < gap)
+      w = "paced";
+    else if (b->last_fail && now - b->last_fail < POOL_FAIL_AVOID)
+      w = "failed";
+  }
+  state->jump_why = NULL;
+  snprintf(state->dial_why, sizeof(state->dial_why), "%s", w);
+}
+
 /* ---- server rebalance force (CMD_BOT_MOVE) ------------------------------ */
 
 /* bot move <bot> server <s>: go to that pool entry now (one bot, so no
@@ -933,6 +999,7 @@ bool pool_move_to_entry(bot_state_t *state, const char *entry) {
               state->server_list[to]);
   state->current_server_index = to;
   state->jump_slot1 = to + 1;
+  state->jump_why = "move";
   if (state->status & S_CONNECTED) {
     irc_printf(state, "QUIT :Moving servers\r\n");
     irc_disconnect(state);
@@ -965,6 +1032,7 @@ bool pool_move_to_first(bot_state_t *state) {
               state->server_list[to]);
   state->current_server_index = to;
   state->jump_slot1 = to + 1;
+  state->jump_why = "move";
   irc_printf(state, "QUIT :Rebalancing servers\r\n");
   irc_disconnect(state);
   return true;

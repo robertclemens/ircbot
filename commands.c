@@ -573,6 +573,18 @@ static void log_user_command(bot_state_t *state, const char *tag,
   log_message(L_CMD, state, "[%s] %s\n", tag, line);
 }
 
+/* `jump`: the host of "host[:port]" or "[v6][:port]" into out; true when a
+ * port follows.  A bracketed host keeps its brackets, as the pool and the
+ * dial list hold it. */
+static bool jump_host_split(const char *in, char *out, size_t cap) {
+  snprintf(out, cap, "%s", in);
+  char *colon = out[0] == '[' ? strstr(out, "]:") : strrchr(out, ':');
+  if (!colon) return false;
+  if (out[0] == '[') colon++;
+  *colon = '\0';
+  return true;
+}
+
 static void dispatch_user_command(bot_state_t *state, const char *nick,
                                   const char *user_host,
                                   user_record_t *auth_user, bool is_admin,
@@ -1462,27 +1474,24 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
          * (servers on one host differ by port), else the first slot of that
          * host whatever its port. */
         char arg_host[256];
-        snprintf(arg_host, sizeof(arg_host), "%s", arg1);
-        char *arg_colon = strrchr(arg_host, ':');
-        bool arg_port = arg_colon && arg_host[0] != '[';
-        if (arg_colon && !arg_port) arg_colon = NULL;
-        if (arg_colon) *arg_colon = '\0';
+        bool arg_port = jump_host_split(arg1, arg_host, sizeof(arg_host));
         int target_idx = -1;
         for (int i = 0; i < state->server_count && target_idx < 0; i++)
           if (arg_port && strcasecmp(arg1, state->server_list[i]) == 0) target_idx = i;
         for (int i = 0; i < state->server_count && target_idx < 0; i++) {
           if (arg_port) break;
           char srv_host[256];
-          snprintf(srv_host, sizeof(srv_host), "%s", state->server_list[i]);
-          char *srv_colon = strrchr(srv_host, ':');
-          if (srv_colon && srv_host[0] != '[') *srv_colon = '\0';
+          jump_host_split(state->server_list[i], srv_host, sizeof(srv_host));
           if (strcasecmp(arg_host, srv_host) == 0) target_idx = i;
         }
         char jh[POOL_HOST_MAX + 1];
         int jp = 0;
         bool jparsed = target_idx == -1 && state->hub_count > 0 &&
                        pool_hostport_parse(arg1, jh, sizeof(jh), &jp);
-        if (jparsed && pool_entry_outside_order(state, jh, jp)) {
+        /* host only: a pool entry on that host at any port (nightly
+         * 2026-12-01: a new entry not yet in the order was taken for an
+         * outside host and dialed on the default ports) */
+        if (jparsed && pool_entry_outside_order(state, jh, arg_port ? jp : 0)) {
           /* a pool server the hubs' order leaves out: maxperhost, or the
            * order naming it is not here yet */
           irc_printf(state, "PRIVMSG %s :Error: %s is not in my server order (maxperhost for "
@@ -1509,6 +1518,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           state->current_server_index = target_idx;
           /* hub-managed: the load-based pick would ignore the cursor */
           state->jump_slot1 = target_idx + 1;
+          state->jump_why = "jump";
           irc_printf(state, "QUIT :Jumping to %s...\r\n", arg1);
           irc_disconnect(state);
         }
@@ -2709,10 +2719,16 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         /* Pool entries the dial list leaves out, and the dormant local list. */
         const pool_entry_t *un[MAX_POOL_SERVERS];
         int nu = pool_unlisted(state, un, MAX_POOL_SERVERS);
-        for (int i = 0; i < nu && shown < BOT_STATUS_MAX_LINES; i++, shown++)
+        for (int i = 0; i < nu && shown < BOT_STATUS_MAX_LINES; i++, shown++) {
+          if (pool_entry_eligible(un[i])) {
+            irc_printf(state, "PRIVMSG %s :|   %-*s  port %-7d  [not in this bot's server order]\r\n",
+                       nick, host_w, un[i]->s.host, un[i]->s.port);
+            continue;
+          }
           irc_printf(state, "PRIVMSG %s :|   %-*s  port %-7d  [%s%s%s]\r\n", nick, host_w,
                      un[i]->s.host, un[i]->s.port, pool_state_name(un[i]->s.state),
                      un[i]->s.seen[0] ? ": " : "", un[i]->s.seen);
+        }
         for (int i = 0; i < state->local_server_count && shown < BOT_STATUS_MAX_LINES;
              i++, shown++)
           irc_printf(state, "PRIVMSG %s :|   %-*s  local (unused: hub-managed)\r\n", nick,

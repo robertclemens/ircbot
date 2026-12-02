@@ -1074,8 +1074,13 @@ typedef struct {
  * sent when it changes, at most once per CHAN_STATE_DEBOUNCE seconds, and
  * again after every hub link.  RFC 2812 channel names hold no ',' ':' ' ';
  * a list that does not fit ends ",~N" (N more). */
-/* CMD_BOT_IRC_LINK: net|entry|link|network (pool.c link_send). */
-#define IRC_LINK_PAYLOAD_MAX (POOL_NET_ID_MAX + POOL_UUID_LEN + 12 + POOL_NET_NAME_MAX + 8)
+/* CMD_BOT_IRC_LINK: net|entry|link|network|why (pool.c link_send).  why
+ * (2.5.5): one word for a link that is not on the first server of the bot's
+ * order -- order, banned, throttled, wrongnet, failed, paced, jump, move --
+ * or "-"; volatile, never stored. */
+#define IRC_LINK_WHY_MAX 12
+#define IRC_LINK_PAYLOAD_MAX \
+  (POOL_NET_ID_MAX + POOL_UUID_LEN + 12 + POOL_NET_NAME_MAX + IRC_LINK_WHY_MAX + 10)
 #define CHAN_STATE_DEBOUNCE 5
 #define CHAN_STATE_WHY_MAX  12
 #define BOT_CHAN_STATE_MAX  (CFG_MAX_CHANNELS * (MAX_CHAN + CHAN_STATE_WHY_MAX + 3) + 1)
@@ -1413,6 +1418,10 @@ struct bot_state {
   char irc_link[12];            /* connecting / up / down / idle           */
   char irc_link_entry[POOL_UUID_LEN + 1];
   char irc_link_sent[IRC_LINK_PAYLOAD_MAX]; /* last CMD_BOT_IRC_LINK to this hub link */
+  char irc_link_why[IRC_LINK_WHY_MAX + 1];  /* why the link is off the order's first ("" = on it) */
+  char dial_why[IRC_LINK_WHY_MAX + 1];      /* why the current dial is not slot 0             */
+  const char *jump_why;         /* "jump" / "move": who set jump_slot1        */
+  bool hub_netid_seen;          /* this hub link sent CMD_NET_ID: 2.5.5+     */
   pool_order_t pool_order;      /* the hubs' R| server order, cached in .cnf */
   bool pool_order_known;        /* pool_order holds one                    */
   time_t pool_dial_at;          /* jittered dial time, 0 = not drawn yet    */
@@ -2325,6 +2334,7 @@ bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap)
 const pool_entry_t *pool_entry_of_slot(const bot_state_t *state, int slot);
 /* Pool entries the dial list leaves out (deleted excluded), for `servers`. */
 int pool_unlisted(const bot_state_t *state, const pool_entry_t **out, int max);
+bool pool_entry_eligible(const pool_entry_t *e);
 /* A pool entry at host:port that this bot's R| order leaves out (2.5.5: the
  * hubs keep the host under maxperhost there, or the order is not out yet):
  * `jump` refuses it. */
@@ -2364,6 +2374,7 @@ void netproof_ok(bot_state_t *state, const char *nonce, const char *server, cons
  * HRW order breaks ties), skipping slots at their max unless all are; -1 if
  * every slot is held.  *soonest = the earliest hold to end. */
 int pool_pick_slot(bot_state_t *state, time_t now, time_t *soonest);
+void pool_dial_why(bot_state_t *state, int pick, bool once, int jumped, time_t now);
 void config_write_local_with_state_pass(bot_state_t *s);
 
 /* Timestamp for changing an EXISTING replicated record: now, but always past
