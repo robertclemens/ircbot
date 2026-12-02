@@ -359,7 +359,7 @@ static bool ed25519_sign_challenge(bot_state_t *state,
   memcpy(msg + off, state->bot_uuid, uuid_len);       off += uuid_len;
   msg[off++] = '|';
   memcpy(msg + off, hub_eph_pub, 32);                 off += 32;
-  memcpy(msg + off, challenge, 32);                   off += 32;
+  memcpy(msg + off, challenge, 32);
 
   EVP_MD_CTX *md = EVP_MD_CTX_new();
   bool ok = false;
@@ -2080,6 +2080,7 @@ static int access_table_changes(const bot_state_t *state,
 }
 
 static void hub_client_process_config_data(bot_state_t *state, const char *payload) {
+  if (!payload) return;
   log_message(L_DEBUG, state, "[HUB-SYNC] Processing config data from hub\n");
 
   /* Hub is authoritative for user/mask records. Replace rather than merge so
@@ -2095,7 +2096,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
    * still hold, because parsing rebuilds the whole set. */
   bool has_user_lines = false, has_mask_lines = false, has_trust_set = false;
   bool has_access_lines = false, has_pool_lines = false;
-  for (const char *p = payload; p && *p; ) {
+  for (const char *p = payload; *p; ) {
     if ((p[0] == 'a' || p[0] == 'o') && p[1] == '|') has_user_lines = true;
     else if ((p[0] == 'N' || p[0] == 'S' || p[0] == 'R') && p[1] == '|') has_pool_lines = true;
     else if (p[0] == 'm' && p[1] == '|') has_mask_lines = true;

@@ -211,7 +211,8 @@ static void isupport_token(bot_state_t *state, const char *tok) {
 
 void isupport_parse(bot_state_t *state, char *params) {
   char *save;
-  char *tok = strtok_r(params, " ", &save); /* our nick */
+  char *tok;
+  (void)strtok_r(params, " ", &save); /* our nick */
   while ((tok = strtok_r(NULL, " ", &save)) != NULL) {
     if (tok[0] == ':')
       break; /* trailing "are supported by this server" */

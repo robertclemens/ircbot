@@ -145,7 +145,12 @@ static void state_init(bot_state_t *state) {
   isupport_reset(state);
   hub_client_init(state);
   dcc_init(state);
-  srand((unsigned)time(NULL));
+  /* rand() only spreads dial/retry timing, but bots cron starts in the same
+   * second must not share a seed or their jitter moves in lockstep. */
+  unsigned seed;
+  if (RAND_bytes((unsigned char *)&seed, sizeof(seed)) != 1)
+    seed = (unsigned)time(NULL) ^ ((unsigned)getpid() << 16);
+  srand(seed);
 }
 
 static void state_destroy(bot_state_t *state) {
@@ -505,7 +510,6 @@ static void run_config_wizard(void) {
      * prompts now live in mutually exclusive branches, so a wizard restart that
      * switches from standalone to hub-managed would otherwise carry the first
      * pass's admin name/key/masks into the committed config. */
-    hub_managed = false;
     admin_mask_count = 0;
     memset(admin_name,  0, sizeof(admin_name));
     memset(admin_pub,   0, sizeof(admin_pub));

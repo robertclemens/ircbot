@@ -1,17 +1,13 @@
-#include <ctype.h>
-#include <string.h>
-
 #include "glob_overlap.h"
 
-/* ov(i,j): is there a string matched by a[i..] and by b[j..]?
- *   both ended                 -> yes
- *   a[i] == '*'                -> ov(i+1,j)  (star empty)
- *                                 or, if b has a symbol left, ov(i,j+1)
- *                                 (star swallows that symbol of b)
- *   b[j] == '*'                -> symmetric
- *   one ended, other not '*'   -> no
- *   else                       -> symbols compatible and ov(i+1,j+1)
- * Filled bottom-up in two rolling rows. */
+#include <stddef.h>
+#include <string.h>
+
+/* ASCII-only fold: a locale must never change what a ban mask protects. */
+static unsigned char gfold(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+}
+
 bool glob_overlap(const char *a, const char *b) {
   if (!a || !b)
     return true;
@@ -19,25 +15,38 @@ bool glob_overlap(const char *a, const char *b) {
   if (la > GLOB_OVERLAP_MAX || lb > GLOB_OVERLAP_MAX)
     return true;
 
-  unsigned char row[2][GLOB_OVERLAP_MAX + 2];
-  unsigned char *next = row[0], *cur = row[1]; /* row i+1, row i */
+  /* ov[i][j]: do a[i..] and b[j..] share a string?  Filled from the ends
+   * backwards; only the row below (i+1) and the current row are needed. */
+  unsigned char row_a[GLOB_OVERLAP_MAX + 2], row_b[GLOB_OVERLAP_MAX + 2];
+  unsigned char *next = row_a, *cur = row_b;
 
-  /* Row i = la: a has ended. */
-  next[lb] = 1;
-  for (size_t j = lb; j-- > 0;)
-    next[j] = (b[j] == '*') ? next[j + 1] : 0;
-
-  for (size_t i = la; i-- > 0;) {
-    cur[lb] = (a[i] == '*') ? next[lb] : 0; /* b ended */
-    for (size_t j = lb; j-- > 0;) {
+  for (size_t i = la + 1; i-- > 0;) {
+    for (size_t j = lb + 1; j-- > 0;) {
       unsigned char r;
-      if (a[i] == '*' || b[j] == '*') {
-        r = next[j] | cur[j + 1];
-      } else if (a[i] == '?' || b[j] == '?' ||
-                 tolower((unsigned char)a[i]) == tolower((unsigned char)b[j])) {
-        r = next[j + 1];
+      if (i == la && j == lb) {
+        r = 1;
       } else {
+        bool sa = (i < la && a[i] == '*');
+        bool sb = (j < lb && b[j] == '*');
         r = 0;
+        if (sa) {
+          /* a's star takes nothing, or swallows b[j] (any element of b). */
+          if (next[j])
+            r = 1;
+          else if (j < lb && cur[j + 1])
+            r = 1;
+        }
+        if (!r && sb) {
+          if (cur[j + 1])
+            r = 1;
+          else if (i < la && next[j])
+            r = 1;
+        }
+        if (!r && i < la && j < lb && !sa && !sb) {
+          unsigned char x = (unsigned char)a[i], y = (unsigned char)b[j];
+          if ((x == '?' || y == '?' || gfold(x) == gfold(y)) && next[j + 1])
+            r = 1;
+        }
       }
       cur[j] = r;
     }
@@ -45,6 +54,7 @@ bool glob_overlap(const char *a, const char *b) {
     next = cur;
     cur = t;
   }
+  /* The last row filled (i == 0) was swapped into `next`. */
   return next[0] != 0;
 }
 
@@ -59,7 +69,7 @@ static bool hm_split(const char *m, char nick[], char user[], char host[]) {
   nick[bang - m] = '\0';
   memcpy(user, bang + 1, (size_t)(at - bang - 1));
   user[at - bang - 1] = '\0';
-  strcpy(host, at + 1);
+  memcpy(host, at + 1, strlen(at + 1) + 1);
   return true;
 }
 

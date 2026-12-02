@@ -244,8 +244,8 @@ void parser_handle_line(bot_state_t *state, char *line) {
     return;
   }
   if (strcmp(command, "004") == 0) {
-    char *server_name = strtok_r(params, " ", &saveptr_irc);
-    server_name = strtok_r(NULL, " ", &saveptr_irc);
+    (void)strtok_r(params, " ", &saveptr_irc); /* our nick */
+    char *server_name = strtok_r(NULL, " ", &saveptr_irc);
     if (server_name) {
       snprintf(state->actual_server_name, sizeof(state->actual_server_name),
                "%s", server_name);
@@ -577,8 +577,8 @@ void parser_handle_line(bot_state_t *state, char *line) {
         chanenf_roster_set(c, nick, who, is_op, is_halfop, is_voice);
     }
   } else if (strcmp(command, "396") == 0) {
-    char *hostname = strtok_r(params, " ", &saveptr_irc); // Nick
-    hostname = strtok_r(NULL, " ", &saveptr_irc);         // Host
+    (void)strtok_r(params, " ", &saveptr_irc);                // Nick
+    char *hostname = strtok_r(NULL, " ", &saveptr_irc);         // Host
 
     if (hostname) {
       /* 396 gives only the host half, and a cloak can change the ident too.

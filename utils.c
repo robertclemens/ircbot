@@ -990,11 +990,15 @@ static void updater_set_timeouts(CURL *h) {
 }
 
 static bool fetch_url(const char *url, http_response_t *response) {
-  CURL *curl_handle = curl_easy_init();
-  if (!curl_handle) return false;
-
+  /* Always a NUL-terminated buffer: an empty 200 body never reaches the
+   * callback, and callers strlen() what comes back. */
   response->buffer = malloc(1);
   response->size = 0;
+  if (!response->buffer) return false;
+  response->buffer[0] = '\0';
+
+  CURL *curl_handle = curl_easy_init();
+  if (!curl_handle) return false;
 
   curl_easy_setopt(curl_handle, CURLOPT_URL, url);
   curl_easy_setopt(curl_handle, CURLOPT_WRITEFUNCTION, write_callback);
@@ -1017,7 +1021,8 @@ static bool fetch_url(const char *url, http_response_t *response) {
   CURLcode res = curl_easy_perform(curl_handle);
   curl_easy_cleanup(curl_handle);
 
-  return (res == CURLE_OK);
+  /* An empty manifest or signature is a failed fetch, not a document. */
+  return res == CURLE_OK && response->size > 0;
 }
 
 /* A stage reports how far it has got in the note of its status line: "72%" while it
@@ -1146,7 +1151,7 @@ static bool validate_dependency_name(const char *dep) {
   if (strlen(dep) > 64) return false;
 
   for (const char *p = dep; *p; p++) {
-    if (!isalnum(*p) && *p != '-' && *p != '_' && *p != '.' && *p != '+') {
+    if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_' && *p != '.' && *p != '+') {
       return false;
     }
   }
@@ -1177,7 +1182,7 @@ static bool sanitize_filename(const char *input, char *output, size_t output_siz
 
   size_t len = 0;
   for (const char *p = input; *p && len < output_size - 1; p++) {
-    if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.') {
+    if (isalnum((unsigned char)*p) || *p == '-' || *p == '_' || *p == '.') {
       output[len++] = *p;
     }
   }

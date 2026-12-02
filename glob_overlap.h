@@ -3,14 +3,17 @@
 
 #include <stdbool.h>
 
-/* Longest pattern glob_overlap() will analyse; longer input is reported as
- * overlapping (fail closed: callers use it to refuse unsafe bans). */
+/* Longest pattern glob_overlap() examines.  A longer one is reported as
+ * overlapping (fail closed: it is only ever used to REFUSE a ban). */
 #define GLOB_OVERLAP_MAX 256
 
-/* True when at least one string is matched by BOTH glob patterns, where '*'
- * matches any run (including none) and '?' any one character.  Letters
- * compare ASCII case-insensitively.  Pure; no allocation; O(len(a)*len(b)).
- * The hub carries an identical helper. */
+/* Pattern-vs-pattern glob overlap: true when at least one string exists that
+ * BOTH patterns match.  '*' matches any run (possibly empty), '?' exactly one
+ * character, everything else compares ASCII case-insensitively.  Pure: no
+ * allocation, no state, O(len(a) * len(b)) time, stack use bounded by
+ * GLOB_OVERLAP_MAX.  NULL or over-long input -> true (fail closed).
+ * Byte-identical in ircbot and irchub (docs/modes.md §6.2); the testnet's
+ * fuzz/Makefile `codecsame` checks it. */
 bool glob_overlap(const char *a, const char *b);
 
 /* glob_overlap() for nick!user@host ban masks: each pattern is split at its

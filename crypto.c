@@ -519,6 +519,10 @@ int crypto_reply_seal(const unsigned char key[32], const unsigned char *aad,
 
 unsigned char *base64_decode(const char *input, int *out_len) {
     BIO *b64, *bmem;
+    if (!input) {
+        *out_len = 0;
+        return NULL;
+    }
     size_t slen = strlen(input);
     if (slen == 0 || slen > INT_MAX) {
         *out_len = 0;
