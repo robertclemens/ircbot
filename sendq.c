@@ -34,6 +34,7 @@
 #include <time.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 static long long mono_ms(void) {
   struct timespec ts;
@@ -313,7 +314,7 @@ static char *take_protection(bot_state_t *state, size_t *out_len) {
   char *out = malloc(est + 16);
   if (!out)
     return NULL;
-  size_t o = (size_t)snprintf(out, est + 16, "MODE %s ", first.chan);
+  size_t o = (size_t)usnprintf(out, est + 16, "MODE %s ", first.chan);
   char cur = 0;
   for (int i = 0; i < n; i++) {
     if (items[i].sign != cur) {

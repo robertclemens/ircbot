@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 /* LOGFILE, kept open across lines; dev/ino say which file it is. */
 static int g_log_fd = -1;
@@ -61,7 +62,7 @@ static void log_write(log_type_t flag, const bot_state_t *state, char *ring,
   if (file != ring) log_clean(file);
 
   char full_log_line[MAX_LOG_LINE_LEN];
-  snprintf(full_log_line, sizeof(full_log_line), "[%s] %s", time_buf, ring);
+  usnprintf(full_log_line, sizeof(full_log_line), "[%s] %s", time_buf, ring);
 
   /* The log ring is the one part of state every logger writes, including
    * callers holding only a const view (the state itself is never const); the
@@ -73,7 +74,7 @@ static void log_write(log_type_t flag, const bot_state_t *state, char *ring,
   if (buffer_index != -1) {
     log_buffer_t *buffer = &mutable_state->in_memory_logs[buffer_index];
 
-    snprintf(buffer->entries[buffer->log_idx].line, MAX_LOG_LINE_LEN, "%s",
+    usnprintf(buffer->entries[buffer->log_idx].line, MAX_LOG_LINE_LEN, "%s",
              full_log_line);
 
     buffer->log_idx = (buffer->log_idx + 1) % LOG_BUFFER_LINES;
@@ -84,7 +85,7 @@ static void log_write(log_type_t flag, const bot_state_t *state, char *ring,
   }
 
   if (file != ring)
-    snprintf(full_log_line, sizeof(full_log_line), "[%s] %s", time_buf, file);
+    usnprintf(full_log_line, sizeof(full_log_line), "[%s] %s", time_buf, file);
 
 #ifdef DEBUG
   printf("%s\n", full_log_line);
@@ -129,7 +130,7 @@ void log_message(log_type_t flag, const bot_state_t *state, const char *format,
   char base_message[MAX_LOG_LINE_LEN - 40];
   va_list args;
   va_start(args, format);
-  vsnprintf(base_message, sizeof(base_message), format, args);
+  vusnprintf(base_message, sizeof(base_message), format, args);
   va_end(args);
   log_write(flag, state, base_message, base_message);
 }
@@ -151,7 +152,7 @@ static const char *raw_quote(const char *line) {
 static void mask_line(const bot_state_t *state, const char *line, char *out, size_t cap,
                       int depth) {
   char buf[MAX_LOG_LINE_LEN];
-  snprintf(buf, sizeof(buf), "%s", line);
+  usnprintf(buf, sizeof(buf), "%s", line);
   char *tok[64];
   int n = 0;
   for (char *p = buf; *p && n < 64;) {
@@ -209,7 +210,7 @@ static void mask_line(const bot_state_t *state, const char *line, char *out, siz
       keys[ko] = '\0';
       s = keys;
     }
-    int w = snprintf(out + o, cap - o, "%s%s", k ? " " : "", s);
+    int w = usnprintf(out + o, cap - o, "%s%s", k ? " " : "", s);
     if (w < 0) break;
     o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
   }
@@ -224,7 +225,7 @@ void log_mask_keys(const bot_state_t *state, const char *line, char *out, size_t
  * for an admin's getlog; LOGFILE gets its channel keys masked (L1b). */
 void log_raw(const bot_state_t *state, const char *tag, const char *line) {
   char ring[MAX_LOG_LINE_LEN - 40], file[MAX_LOG_LINE_LEN - 40];
-  snprintf(ring, sizeof(ring), "%s%s", tag, line);
+  usnprintf(ring, sizeof(ring), "%s%s", tag, line);
   if (!(state->log_type & L_RAW)) { /* ring only: nothing reaches the file */
     log_write(L_RAW, state, ring, ring);
     secure_wipe(ring, sizeof(ring));

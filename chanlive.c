@@ -11,6 +11,7 @@
 #include <strings.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 /* --- 005 (RPL_ISUPPORT) -------------------------------------------------- */
 
@@ -56,12 +57,12 @@ void isupport_reset(bot_state_t *state) {
   g_casemap = CASEMAP_RFC1459;
   is->modes = ISUPPORT_MODES_DEFAULT;
   is->nicklen = NICKLEN_DEFAULT;
-  snprintf(is->prefix_modes, sizeof(is->prefix_modes), "ov");
-  snprintf(is->prefix_syms, sizeof(is->prefix_syms), "@+");
-  snprintf(is->cm_a, sizeof(is->cm_a), "beI");
-  snprintf(is->cm_b, sizeof(is->cm_b), "k");
-  snprintf(is->cm_c, sizeof(is->cm_c), "l");
-  snprintf(is->cm_d, sizeof(is->cm_d), "imnpst");
+  usnprintf(is->prefix_modes, sizeof(is->prefix_modes), "ov");
+  usnprintf(is->prefix_syms, sizeof(is->prefix_syms), "@+");
+  usnprintf(is->cm_a, sizeof(is->cm_a), "beI");
+  usnprintf(is->cm_b, sizeof(is->cm_b), "k");
+  usnprintf(is->cm_c, sizeof(is->cm_c), "l");
+  usnprintf(is->cm_d, sizeof(is->cm_d), "imnpst");
 }
 
 /* Unix timestamp: 1..20 digits, overflow-checked; 0 when malformed. */
@@ -109,7 +110,7 @@ static void isupport_token(bot_state_t *state, const char *tok) {
     /* the network check (pool.c) compares it; an unusable value reads as
      * none sent */
     is->network[0] = '\0';
-    if (!neg && pool_net_name_ok(val)) snprintf(is->network, sizeof(is->network), "%s", val);
+    if (!neg && pool_net_name_ok(val)) usnprintf(is->network, sizeof(is->network), "%s", val);
     return;
   }
   if (nl == 11 && strncmp(tok, "CASEMAPPING", 11) == 0) {
@@ -160,8 +161,8 @@ static void isupport_token(bot_state_t *state, const char *tok) {
     }
   } else if (nl == 6 && strncmp(tok, "PREFIX", 6) == 0) {
     if (neg) {
-      snprintf(is->prefix_modes, sizeof(is->prefix_modes), "ov");
-      snprintf(is->prefix_syms, sizeof(is->prefix_syms), "@+");
+      usnprintf(is->prefix_modes, sizeof(is->prefix_modes), "ov");
+      usnprintf(is->prefix_syms, sizeof(is->prefix_syms), "@+");
       return;
     }
     /* "(ohv)@%+": equal numbers of mode letters and symbols, at most 8 */
@@ -205,7 +206,7 @@ static void isupport_token(bot_state_t *state, const char *tok) {
       else p += fl;
     }
     for (int i = 0; i < 4; i++)
-      snprintf(fields[i], fsz[i], "%s", tmp[i]);
+      usnprintf(fields[i], fsz[i], "%s", tmp[i]);
   }
 }
 
@@ -322,7 +323,7 @@ void chanlive_ban_add(bot_state_t *state, chan_t *c, const char *mask,
   live_ban_t *b = &c->bans[c->ban_count++];
   b->mask = copy;
   b->when = when;
-  snprintf(b->setter, sizeof(b->setter), "%.*s", (int)sizeof(b->setter) - 1,
+  usnprintf(b->setter, sizeof(b->setter), "%.*s", (int)sizeof(b->setter) - 1,
            setter ? setter : "");
 }
 
@@ -384,7 +385,7 @@ void chanlive_apply(bot_state_t *state, chan_t *c, const char *modes,
       if (adding) {
         c->live_flags |= chan_live_bit('k');
         if (a)
-          snprintf(c->live_key, sizeof(c->live_key), "%s", a);
+          usnprintf(c->live_key, sizeof(c->live_key), "%s", a);
       } else {
         c->live_flags &= ~chan_live_bit('k');
         c->live_key[0] = '\0';
@@ -523,7 +524,7 @@ int chanlive_who_body(const bot_state_t *state, const chan_t *c, char *out, size
     if (c->live_flags & chan_live_bit(ch)) modes[m++] = ch;
   modes[m == 1 ? 0 : m] = '\0';
   size_t len = 0;
-  int n = snprintf(out, size, "t|%d|%lld\nB|%s\nT|%s\nM|%d|%ld|%s\nK|%s\nC|%d|%d\nN|",
+  int n = usnprintf(out, size, "t|%d|%lld\nB|%s\nT|%s\nM|%d|%ld|%s\nK|%s\nC|%d|%d\nN|",
                    c->topic_known ? 1 : 0, (long long)c->topic_at, c->topic_by, c->topic,
                    c->live_known ? 1 : 0, c->live_limit, modes, c->live_key, c->roster_count,
                    c->roster_count >= MAX_ROSTER_SIZE ? 1 : 0);
@@ -532,7 +533,7 @@ int chanlive_who_body(const bot_state_t *state, const chan_t *c, char *out, size
   for (int i = 0; i < c->roster_count; i++) {
     const roster_entry_t *r = &c->roster[i];
     const char *pfx = r->is_op ? "@" : r->is_halfop ? "%" : r->is_voice ? "+" : "";
-    n = snprintf(out + len, size - len, "%s%s%s", i ? " " : "", pfx, r->nick);
+    n = usnprintf(out + len, size - len, "%s%s%s", i ? " " : "", pfx, r->nick);
     if (n < 0 || (size_t)n >= size - len) return -1;
     len += (size_t)n;
   }
@@ -587,7 +588,7 @@ static int mode_sync(bot_state_t *state, chan_t *c, bool skip_limit, bool dry,
   const char *spec = chancfg_get_modes(state, c);
   char want[128];
   if (strlen(spec) >= sizeof(want)) {
-    snprintf(summary, summary_size, "stored modes too long");
+    usnprintf(summary, summary_size, "stored modes too long");
     return -1;
   }
   memcpy(want, spec, strlen(spec) + 1);
@@ -600,14 +601,14 @@ static int mode_sync(bot_state_t *state, chan_t *c, bool skip_limit, bool dry,
   long want_limit = 0;
   bool adding = true;
   if (!letters) {
-    snprintf(summary, summary_size, "no stored modes");
+    usnprintf(summary, summary_size, "no stored modes");
     return -1;
   }
   for (const char *m = letters; *m; m++) {
     if (*m == '+') { adding = true; continue; }
     if (*m == '-') { adding = false; continue; }
     if (!strchr("imnpstkl", *m)) {
-      snprintf(summary, summary_size, "stored modes hold '%c'", *m);
+      usnprintf(summary, summary_size, "stored modes hold '%c'", *m);
       return -1;
     }
     dir[(unsigned char)*m & 0x7f] = adding ? '+' : '-';
@@ -615,13 +616,13 @@ static int mode_sync(bot_state_t *state, chan_t *c, bool skip_limit, bool dry,
   if (dir['l' & 0x7f] == '+') {
     if (!limit_arg || !all_digits(limit_arg, strlen(limit_arg)) ||
         (want_limit = strtol(limit_arg, NULL, 10)) < 1 || want_limit > 99999) {
-      snprintf(summary, summary_size, "stored limit is not usable");
+      usnprintf(summary, summary_size, "stored limit is not usable");
       return -1;
     }
   }
   bool known = c->live_known;
   if (require_known && !known) {
-    snprintf(summary, summary_size, "live modes not known yet");
+    usnprintf(summary, summary_size, "live modes not known yet");
     return -1;
   }
   int queued = 0;
@@ -666,7 +667,7 @@ static int mode_sync(bot_state_t *state, chan_t *c, bool skip_limit, bool dry,
     EMIT(state, "MODE %s -l\r\n", c->name);
     queued++;
   }
-  snprintf(summary, summary_size, "%d change%s queued", queued,
+  usnprintf(summary, summary_size, "%d change%s queued", queued,
            queued == 1 ? "" : "s");
   return queued;
 }

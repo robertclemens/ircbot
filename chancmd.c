@@ -19,6 +19,7 @@
 #include <time.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 
 static void say(bot_state_t *state, const char *nick, const char *text) {
@@ -84,16 +85,16 @@ static bool parse_modes(const char *modes, char **args, int nargs, char *stored,
       continue;
     }
     if (!strchr("imnpstkl", *m)) {
-      snprintf(err, err_size, "'%c' is not a channel mode I manage (i m n p s t k l)", *m);
+      usnprintf(err, err_size, "'%c' is not a channel mode I manage (i m n p s t k l)", *m);
       return false;
     }
     if (seen[(unsigned char)*m & 0x7f]) {
-      snprintf(err, err_size, "'%c' given twice", *m);
+      usnprintf(err, err_size, "'%c' given twice", *m);
       return false;
     }
     seen[(unsigned char)*m & 0x7f] = 1;
     if (ll + 3 >= sizeof(letters)) {
-      snprintf(err, err_size, "mode string too long");
+      usnprintf(err, err_size, "mode string too long");
       return false;
     }
     char want = adding ? '+' : '-';
@@ -107,7 +108,7 @@ static bool parse_modes(const char *modes, char **args, int nargs, char *stored,
     if (*m == 'k') {
       if (adding) {
         if (ai >= nargs || !key_ok(args[ai])) {
-          snprintf(err, err_size, "+k needs a key (1..%d bytes, no space, comma or control character)", MAX_KEY - 1);
+          usnprintf(err, err_size, "+k needs a key (1..%d bytes, no space, comma or control character)", MAX_KEY - 1);
           return false;
         }
         *key = args[ai++];
@@ -117,35 +118,35 @@ static bool parse_modes(const char *modes, char **args, int nargs, char *stored,
     } else if (*m == 'l' && adding) {
       char *end;
       if (ai >= nargs) {
-        snprintf(err, err_size, "+l needs a limit (1..99999)");
+        usnprintf(err, err_size, "+l needs a limit (1..99999)");
         return false;
       }
       const char *a = args[ai++];
       limit = strtol(a, &end, 10);
       if (*a == '\0' || *end != '\0' || strlen(a) > 5 || limit < 1 ||
           limit > 99999) {
-        snprintf(err, err_size, "the limit must be 1..99999");
+        usnprintf(err, err_size, "the limit must be 1..99999");
         return false;
       }
     }
   }
   letters[ll] = '\0';
   if (ll == 0) {
-    snprintf(err, err_size, "no modes given");
+    usnprintf(err, err_size, "no modes given");
     return false;
   }
   if (ai != nargs) {
-    snprintf(err, err_size, "wrong number of arguments for the modes");
+    usnprintf(err, err_size, "wrong number of arguments for the modes");
     return false;
   }
   if (plus_s && plus_p) {
-    snprintf(err, err_size, "+s and +p together are refused");
+    usnprintf(err, err_size, "+s and +p together are refused");
     return false;
   }
-  int w = limit > 0 ? snprintf(stored, stored_size, "%s %ld", letters, limit)
-                    : snprintf(stored, stored_size, "%s", letters);
+  int w = limit > 0 ? usnprintf(stored, stored_size, "%s %ld", letters, limit)
+                    : usnprintf(stored, stored_size, "%s", letters);
   if (w < 0 || (size_t)w > C_MODES_MAX) {
-    snprintf(err, err_size, "mode string too long");
+    usnprintf(err, err_size, "mode string too long");
     return false;
   }
   return true;
@@ -153,7 +154,7 @@ static bool parse_modes(const char *modes, char **args, int nargs, char *stored,
 
 static void show_modes(bot_state_t *state, const char *nick, chan_t *c) {
   char line[256];
-  snprintf(line, sizeof(line), "%s: stored modes %s%s, key %s, %s", c->name,
+  usnprintf(line, sizeof(line), "%s: stored modes %s%s, key %s, %s", c->name,
            chancfg_get_modes(state, c),
            (c->cfg_active && c->cfg_ts > 0 && c->cfg_modes[0]) ? ""
            : " (default)", c->key[0] ? "set" : "none",
@@ -206,9 +207,9 @@ void chancmd_chanmode(bot_state_t *state, const char *nick,
   /* An admin's key is c|'s (compared with the key in use, learned or not). */
   bool key_changed = false;
   char old_key[MAX_KEY];
-  snprintf(old_key, sizeof(old_key), "%s", c->ckey);
+  usnprintf(old_key, sizeof(old_key), "%s", c->ckey);
   if (key && strcmp(c->key, key) != 0) {
-    snprintf(c->ckey, sizeof(c->ckey), "%s", key);
+    usnprintf(c->ckey, sizeof(c->ckey), "%s", key);
     key_changed = true;
   } else if (key_clear && (c->key[0] || c->ckey[0])) {
     /* -k also drops a stored key an operator's -k already made stale */
@@ -216,7 +217,7 @@ void chancmd_chanmode(bot_state_t *state, const char *nick,
     key_changed = true;
   }
   if (!chancfg_local_c(state, c, stored, c->cfg_settings)) {
-    snprintf(c->ckey, sizeof(c->ckey), "%s", old_key);
+    usnprintf(c->ckey, sizeof(c->ckey), "%s", old_key);
     secure_wipe(old_key, sizeof(old_key));
     say(state, nick, "Error: could not store the modes.");
     return;
@@ -231,7 +232,7 @@ void chancmd_chanmode(bot_state_t *state, const char *nick,
   char sum[64];
   if (c->status == C_IN && c->i_am_opped) {
     if (chanmode_apply_stored(state, c, sum, sizeof(sum)) < 0)
-      snprintf(sum, sizeof(sum), "could not apply");
+      usnprintf(sum, sizeof(sum), "could not apply");
     irc_printf(state, "PRIVMSG %s :%s: modes stored (%s) and applied: %s.\r\n",
                nick, c->name, stored[0] ? stored : "network default", sum);
   } else {
@@ -258,17 +259,17 @@ static void show_settings(bot_state_t *state, const char *nick, chan_t *c) {
       continue;
     char val[24];
     if (i < CS_COUNT) {
-      snprintf(val, sizeof(val), "%ld", chancfg_get(state, c, (cset_id_t)i));
+      usnprintf(val, sizeof(val), "%ld", chancfg_get(state, c, (cset_id_t)i));
     } else {
       int n, s;
       if (chancfg_get_flood(state, c, (flood_kind_t)(i - CS_COUNT), &n, &s))
-        snprintf(val, sizeof(val), "%d:%d", n, s);
+        usnprintf(val, sizeof(val), "%d:%d", n, s);
       else
-        snprintf(val, sizeof(val), "off");
+        usnprintf(val, sizeof(val), "off");
     }
     static const char SRC[3] = {'b', 'n', 'c'};
     char item[80];
-    int il = snprintf(item, sizeof(item), "%s=%s(%c)  ", name, val,
+    int il = usnprintf(item, sizeof(item), "%s=%s(%c)  ", name, val,
                       SRC[chancfg_item_source(state, c, i)]);
     if (rl + (size_t)il >= sizeof(row)) {
       say(state, nick, row);
@@ -305,7 +306,7 @@ void chancmd_chanset(bot_state_t *state, const char *nick,
   }
 
   char sets[D_SETTINGS_MAX + 1], why[160];
-  snprintf(sets, sizeof(sets), "%s", net ? state->net_settings : c->cfg_settings);
+  usnprintf(sets, sizeof(sets), "%s", net ? state->net_settings : c->cfg_settings);
   int edits = 0;
   while (tok) {
     char full[48];
@@ -333,7 +334,7 @@ void chancmd_chanset(bot_state_t *state, const char *nick,
       /* "ctcp" is both a channel and a bot flood: on `default` the channel
        * one is `flood ctcp`, the bot one `flood bot ctcp` is not offered --
        * cmd and msg are unambiguous, ctcp picks the channel flood. */
-      snprintf(full, sizeof(full), "%s %s",
+      usnprintf(full, sizeof(full), "%s %s",
                (net && bot && strcmp(type, "ctcp") != 0) ? "bflood" : "flood",
                type);
       item = full;
@@ -344,7 +345,7 @@ void chancmd_chanset(bot_state_t *state, const char *nick,
         say(state, nick, "Syntax: bflood <cmd|msg|ctcp> <N:S|off|default>");
         return;
       }
-      snprintf(full, sizeof(full), "bflood %s", type);
+      usnprintf(full, sizeof(full), "bflood %s", type);
       item = full;
     } else {
       item = tok;
@@ -535,9 +536,9 @@ void chancmd_bans(bot_state_t *state, const char *nick, char *args) {
       continue;
     char left[32];
     if (b->expires)
-      snprintf(left, sizeof(left), "%ldm", (long)((b->expires - now + 59) / 60));
+      usnprintf(left, sizeof(left), "%ldm", (long)((b->expires - now + 59) / 60));
     else
-      snprintf(left, sizeof(left), "perm");
+      usnprintf(left, sizeof(left), "perm");
     irc_printf(state, "PRIVMSG %s :%s %s %s%s by %s%s%s\r\n", nick, b->chan,
                b->mask, left, strchr(b->flags, 's') ? " sticky" : "", b->setter,
                b->reason[0] ? ": " : "", b->reason);

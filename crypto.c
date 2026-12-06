@@ -8,11 +8,40 @@
 #include <string.h>
 
 #include "bot.h"
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
+#include "utf8_cut.h"
 
 void secure_wipe(void *ptr, size_t len) {
     if (!ptr) return;
     volatile unsigned char *p = ptr;
     while (len--) *p++ = 0;
+}
+
+/* After rename(tmp, path): fsync the directory that holds `path`, so the
+ * rename itself survives a power loss or kernel crash (the data was fsync'd
+ * before it).  Best effort: the new file is already in place, so a failure
+ * here never undoes the write (hardening §4, 2.5.6). */
+bool fsync_parent(const char *path) {
+  char dir[PATH_MAX];
+  const char *slash = path ? strrchr(path, '/') : NULL;
+  if (!slash) {
+    dir[0] = '.';
+    dir[1] = '\0';
+  } else if (slash == path) {
+    dir[0] = '/';
+    dir[1] = '\0';
+  } else {
+    size_t n = (size_t)(slash - path);
+    if (n >= sizeof(dir)) return false;
+    memcpy(dir, path, n);
+    dir[n] = '\0';
+  }
+  int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return false;
+  bool ok = fsync(fd) == 0;
+  return close(fd) == 0 && ok;
 }
 
 bool crypto_derive_config_key(const char *password, const unsigned char *salt,
@@ -382,10 +411,10 @@ void crypto_key_fingerprint(const unsigned char pub[HUB_KEY_RAW_LEN],
     unsigned char h[32];
     unsigned int hl = 0;
     if (EVP_Digest(pub, HUB_KEY_RAW_LEN, h, &hl, EVP_sha256(), NULL) != 1 || hl != 32) {
-        snprintf(out, KEY_FP_LEN + 1, "????:????:????:????");
+        usnprintf(out, KEY_FP_LEN + 1, "????:????:????:????");
         return;
     }
-    snprintf(out, KEY_FP_LEN + 1, "%02x%02x:%02x%02x:%02x%02x:%02x%02x",
+    usnprintf(out, KEY_FP_LEN + 1, "%02x%02x:%02x%02x:%02x%02x:%02x%02x",
              h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
 }
 

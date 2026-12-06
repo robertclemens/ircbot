@@ -40,7 +40,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * way).  This is the version the bot reports in CMD_BOT_PRESENCE, and the
  * one every upgrade comparison is made against. */
 #ifndef BOT_VERSION
-#define BOT_VERSION "2.5.5"
+#define BOT_VERSION "2.5.6"
 #endif
 
 // Only edit this section
@@ -120,10 +120,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define UPGRADE_OPS_WAIT 180
 /* The staged new binary's -selftest must finish within this many seconds. */
 #define UPGRADE_SELFTEST_SECS 15
-/* The oldest upgrade target: anything below 2.5.4 cannot link with a 2.5.5
- * hub (MESH_MIN_VERSION 2.5.4), and below 2.5.0 cannot read this config or
+/* The oldest upgrade target: anything below 2.5.5 cannot link with a 2.5.6
+ * hub (MESH_MIN_VERSION 2.5.5), and below 2.5.0 cannot read this config or
  * pass file (PBKDF2 600k since 2.5.0). */
-#define UPGRADE_TARGET_MIN "2.5.4"
+#define UPGRADE_TARGET_MIN "2.5.5"
 /* Marker ops line capacity: channel names, space-separated. */
 #define UPGRADE_OPS_MAX 1024
 #define SALT_SIZE 16          // Modern standard: 128-bit entropy (matches hub)
@@ -574,8 +574,7 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
 #define CMD_NET_HELD       0xA2
 /* CMD_BOT_IRC_SRC "<ip>|-": the address this bot dials IRC from, its vhost
  * (an IPv4/IPv6 literal) or "-" for none (the hub then takes the address
- * the link comes from).  Bot -> 2.5.5 hub only: sent when CMD_NET_ID
- * arrives, which a 2.5.4 hub never sends.  Volatile on the hub: maxperhost
+ * the link comes from).  Sent when CMD_NET_ID arrives.  Volatile on the hub: maxperhost
  * counts bots by it (irchub server order plan §12). */
 #define CMD_BOT_IRC_SRC    0xA4
 #define NETID_REFUSED_LOG  3600  /* s: "every hub refuses" warning interval */
@@ -1421,7 +1420,6 @@ struct bot_state {
   char irc_link_why[IRC_LINK_WHY_MAX + 1];  /* why the link is off the order's first ("" = on it) */
   char dial_why[IRC_LINK_WHY_MAX + 1];      /* why the current dial is not slot 0             */
   const char *jump_why;         /* "jump" / "move": who set jump_slot1        */
-  bool hub_netid_seen;          /* this hub link sent CMD_NET_ID: 2.5.5+     */
   pool_order_t pool_order;      /* the hubs' R| server order, cached in .cnf */
   bool pool_order_known;        /* pool_order holds one                    */
   time_t pool_dial_at;          /* jittered dial time, 0 = not drawn yet    */
@@ -1499,7 +1497,9 @@ struct bot_state {
   int ignored_chan_count;
   int chan_count;
   /* startup_password holds the plaintext config-file password for the
-   * lifetime of the process (needed on every config write).  It is mlock'd
+   * lifetime of the process (needed on every config write), the only
+   * plaintext copy after startup: config writes read it in place, main()'s
+   * startup buffer is wiped at the handoff.  It is mlock'd
    * so the OS cannot page it to swap, and OPENSSL_cleanse'd at shutdown.
    *
    * Threat model: mlock prevents swap-file / hibernate leaks.  Root with
@@ -2205,6 +2205,7 @@ int crypto_reply_seal(const unsigned char key[32], const unsigned char *aad,
                       unsigned char *out, size_t out_cap);
 /* Volatile-pointer secure zero. Compiler may NOT elide. */
 void secure_wipe(void *ptr, size_t len);
+bool fsync_parent(const char *path);
 char *base64_encode(const unsigned char *input, int length);
 unsigned char *base64_decode(const char *input, int *out_len);
 void hub_client_init(bot_state_t *state);
@@ -2308,7 +2309,6 @@ void bot_comms_process_payload(bot_state_t *state, const char *payload);
 bool bot_comms_handle_privmsg(bot_state_t *state, const char *nick,
                               const char *user_host, const char *message);
 void bot_set_startup_pass(bot_state_t *s, const char *pass);
-void bot_get_startup_pass(const bot_state_t *s, char out[MAX_PASS]);
 void config_write_with_state_pass(bot_state_t *s);
 
 /* ---- Server pool (pool.c, 2.5.4) ---- */

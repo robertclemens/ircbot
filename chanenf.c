@@ -31,6 +31,7 @@
 #include <openssl/evp.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 #define RECENT_ACT_MS  30000   /* same kick / deop / reop again: pending until
                                 * its MODE / KICK echo (recent_ack) or this */
@@ -211,8 +212,8 @@ bool chanenf_roster_set(chan_t *c, const char *nick, const char *hostmask,
       return false;
     e = &c->roster[c->roster_count++];
   }
-  snprintf(e->nick, sizeof(e->nick), "%s", nick);
-  snprintf(e->hostmask, sizeof(e->hostmask), "%s", hostmask);
+  usnprintf(e->nick, sizeof(e->nick), "%s", nick);
+  usnprintf(e->hostmask, sizeof(e->hostmask), "%s", hostmask);
   e->auth_gen = 0; /* the cached verdict was for the old hostmask */
   e->is_op = op;
   e->is_halfop = halfop;
@@ -261,7 +262,7 @@ static bool elig_add(elig_t *el, int *n, const char *lc_chan, const char *id) {
   for (int i = 0; i < 8; i++)
     h = (h << 8) | md[i];
   el[*n].h = h;
-  snprintf(el[*n].id, sizeof(el[*n].id), "%s", id);
+  usnprintf(el[*n].id, sizeof(el[*n].id), "%s", id);
   (*n)++;
   return true;
 }
@@ -279,7 +280,7 @@ int chanenf_deal_rank(bot_state_t *state, const chan_t *c, int job) {
   int n = 0;
   char lc[MAX_CHAN], me[64];
   lower_copy(lc, sizeof(lc), c->name);
-  snprintf(me, sizeof(me), "%s",
+  usnprintf(me, sizeof(me), "%s",
            state->bot_uuid[0] ? state->bot_uuid : state->current_nick);
   if (!elig_add(el, &n, lc, me))
     return -1;
@@ -325,7 +326,7 @@ static bool all_in(const char *s, size_t len, const char *set) {
 /* The host widened one step; cloaks and short names stay as they are. */
 static void widen_host(const char *host, char *out, size_t out_size) {
   size_t hl = strlen(host);
-  snprintf(out, out_size, "%s", host);
+  usnprintf(out, out_size, "%s", host);
   if (strchr(host, '/'))
     return; /* cloak: never widened */
   if (strchr(host, ':')) {
@@ -384,7 +385,7 @@ static void widen_host(const char *host, char *out, size_t out_size) {
   if (labels < 3)
     return;
   const char *dot = strchr(host, '.');
-  snprintf(out, out_size, "*%s", dot);
+  usnprintf(out, out_size, "*%s", dot);
 }
 
 bool chanenf_ban_mask(int type, const char *nuh, char *out, size_t out_size) {
@@ -424,16 +425,16 @@ bool chanenf_ban_mask(int type, const char *nuh, char *out, size_t out_size) {
   char ubuf[80];
   switch (type % 5) {
   case 0:
-    snprintf(ubuf, sizeof(ubuf), "%s", user);
+    usnprintf(ubuf, sizeof(ubuf), "%s", user);
     break;
   case 1: case 3:
-    snprintf(ubuf, sizeof(ubuf), "*%s", user[0] == '~' ? user + 1 : user);
+    usnprintf(ubuf, sizeof(ubuf), "*%s", user[0] == '~' ? user + 1 : user);
     break;
   default: /* 2, 4 */
-    snprintf(ubuf, sizeof(ubuf), "*");
+    usnprintf(ubuf, sizeof(ubuf), "*");
     break;
   }
-  int n = snprintf(out, out_size, "%s!%s@%s", nk, ubuf, h);
+  int n = usnprintf(out, out_size, "%s!%s@%s", nk, ubuf, h);
   if (n < 0 || (size_t)n >= out_size || (size_t)n > BAN_MASK_MAX) {
     out[0] = '\0';
     return false;
@@ -454,7 +455,7 @@ static bool allowed_members(bot_state_t *state, const chan_t *c,
     const roster_entry_t *e = &c->roster[i];
     if (entry_authorised(state, c->name, e) && auth_wildcard_match(mask, e->hostmask)) {
       if (who && who_size)
-        snprintf(who, who_size, "member %s", e->nick);
+        usnprintf(who, who_size, "member %s", e->nick);
       return false;
     }
   }
@@ -465,7 +466,7 @@ bool chanenf_ban_allowed(bot_state_t *state, const chan_t *c, const char *mask,
                          char *who, size_t who_size) {
   if (!mask || !safe_token(mask, BAN_MASK_MAX)) {
     if (who && who_size)
-      snprintf(who, who_size, "bad mask");
+      usnprintf(who, who_size, "bad mask");
     return false;
   }
   if (!allowed_members(state, c, mask, who, who_size))
@@ -536,8 +537,8 @@ static ban_track_t *track_get(bot_state_t *state, const char *chan,
   if (!t)
     t = oldest ? oldest : &state->ban_track[0]; /* full (or no memory) */
   memset(t, 0, sizeof(*t));
-  snprintf(t->chan, sizeof(t->chan), "%s", chan);
-  snprintf(t->mask, sizeof(t->mask), "%s", mask);
+  usnprintf(t->chan, sizeof(t->chan), "%s", chan);
+  usnprintf(t->mask, sizeof(t->mask), "%s", mask);
   t->last_match = now; /* the idle clock starts the first time we see it */
   return t;
 }
@@ -550,7 +551,7 @@ unsigned chanenf_offence(bot_state_t *state, const char *chan, const char *nuh) 
   lower_copy(lc, sizeof(lc), chan);
   lower_copy(lh, sizeof(lh), at ? at + 1 : nuh);
   char key[MAX_CHAN + 128];
-  snprintf(key, sizeof(key), "%s|%s", lc, lh);
+  usnprintf(key, sizeof(key), "%s|%s", lc, lh);
   chan_t *c = channel_find(state, chan);
   long bt = chancfg_get(state, c, CS_BANTIME);
   time_t now = time(NULL), span = bt > 0 ? (time_t)bt * 60 : 86400;
@@ -573,7 +574,7 @@ unsigned chanenf_offence(bot_state_t *state, const char *chan, const char *nuh) 
   }
   if (!slot)
     slot = oldest;
-  snprintf(slot->key, sizeof(slot->key), "%s", key);
+  usnprintf(slot->key, sizeof(slot->key), "%s", key);
   slot->when = now;
   slot->count = 1;
   return 1;
@@ -597,7 +598,7 @@ static bool recent_check(bot_state_t *state, const char *key,
     return false;
   enf_recent_t *r = &state->enf_recent[state->enf_recent_idx];
   state->enf_recent_idx = (state->enf_recent_idx + 1) % ENF_RECENT;
-  snprintf(r->key, sizeof(r->key), "%s", lk);
+  usnprintf(r->key, sizeof(r->key), "%s", lk);
   r->when_ms = t;
   return false;
 }
@@ -605,14 +606,14 @@ static bool recent_check(bot_state_t *state, const char *key,
 static bool recent_key(bot_state_t *state, const chan_t *c, const char *act,
                        const char *target, long long window_ms) {
   char key[sizeof(state->enf_recent[0].key)];
-  snprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
+  usnprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
   return recent_check(state, key, window_ms, true);
 }
 
 static bool recent_peek(bot_state_t *state, const chan_t *c, const char *act,
                         const char *target, long long window_ms) {
   char key[sizeof(state->enf_recent[0].key)];
-  snprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
+  usnprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
   return recent_check(state, key, window_ms, false);
 }
 
@@ -620,7 +621,7 @@ static bool recent_peek(bot_state_t *state, const chan_t *c, const char *act,
 static void recent_ack(bot_state_t *state, const chan_t *c, const char *act,
                        const char *target) {
   char key[sizeof(state->enf_recent[0].key)], lk[sizeof(key)];
-  snprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
+  usnprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
   lower_copy(lk, sizeof(lk), key);
   for (int i = 0; i < ENF_RECENT; i++)
     if (state->enf_recent[i].when_ms && strcmp(state->enf_recent[i].key, lk) == 0)
@@ -642,7 +643,7 @@ static void act_deop(bot_state_t *state, chan_t *c, const char *nick,
   if (!e || (half ? !e->is_halfop : !e->is_op) || entry_authorised(state, c->name, e))
     return;
   char nk[MAX_MEMBER_NICK]; /* irc_printf can drop the link: no use of e after */
-  snprintf(nk, sizeof(nk), "%s", e->nick);
+  usnprintf(nk, sizeof(nk), "%s", e->nick);
   if (recent_key(state, c, half ? "dehalf" : "deop", nk, RECENT_ACT_MS))
     return;
   irc_printf(state, "MODE %s -%c %s\r\n", c->name, half ? 'h' : 'o', nk);
@@ -657,7 +658,7 @@ static void act_reop(bot_state_t *state, chan_t *c, const char *nick,
   if (!e || e->is_op || is_me(state, e->nick) || !entry_authorised(state, c->name, e))
     return;
   char nk[MAX_MEMBER_NICK];
-  snprintf(nk, sizeof(nk), "%s", e->nick);
+  usnprintf(nk, sizeof(nk), "%s", e->nick);
   if (recent_key(state, c, "reop", nk, RECENT_ACT_MS))
     return;
   irc_printf(state, "MODE %s +o %s\r\n", c->name, nk);
@@ -672,7 +673,7 @@ static void act_kick(bot_state_t *state, chan_t *c, const char *nick,
   if (!e || entry_authorised(state, c->name, e))
     return;
   char nk[MAX_MEMBER_NICK];
-  snprintf(nk, sizeof(nk), "%s", e->nick);
+  usnprintf(nk, sizeof(nk), "%s", e->nick);
   if (recent_key(state, c, "kick", nk, RECENT_ACT_MS))
     return;
   char why[BAN_REASON_MAX + 1];
@@ -693,7 +694,7 @@ static ban_set_t ban_set(bot_state_t *state, chan_t *c, const char *mask_in,
   /* mask_in may point into c->bans or the job table: own copy, as the link
    * (and with it the ban list) can go away inside irc_printf */
   char mask[BAN_MASK_MAX + 1];
-  snprintf(mask, sizeof(mask), "%s", mask_in);
+  usnprintf(mask, sizeof(mask), "%s", mask_in);
   if (live_has_ban(c, mask))
     return BS_LIVE;
   if (c->ban_list_known && c->ban_count >= isupport_ban_cap(state))
@@ -734,7 +735,7 @@ static void act_unban(bot_state_t *state, chan_t *c, const char *mask_in,
   if (!c->i_am_opped || !safe_token(mask_in, BAN_MASK_MAX))
     return;
   char mask[BAN_MASK_MAX + 1]; /* see act_ban */
-  snprintf(mask, sizeof(mask), "%s", mask_in);
+  usnprintf(mask, sizeof(mask), "%s", mask_in);
   if (!live_has_ban(c, mask))
     return;
   if (recent_key(state, c, "unban", mask, RECENT_ACT_MS))
@@ -768,9 +769,9 @@ static void auto_ban_note(bot_state_t *state, const chan_t *c, const char *nuh,
     if (!slot || !a->chan[0] || (slot->chan[0] && a->set_ms < slot->set_ms))
       slot = a;
   }
-  snprintf(slot->chan, sizeof(slot->chan), "%s", c->name);
-  snprintf(slot->nuh, sizeof(slot->nuh), "%s", nuh);
-  snprintf(slot->mask, sizeof(slot->mask), "%s", mask);
+  usnprintf(slot->chan, sizeof(slot->chan), "%s", c->name);
+  usnprintf(slot->nuh, sizeof(slot->nuh), "%s", nuh);
+  usnprintf(slot->mask, sizeof(slot->mask), "%s", mask);
   slot->set_ms = now_ms();
   long bt = chancfg_get(state, c, CS_BANTIME);
   slot->expires = bt > 0 ? time(NULL) + (time_t)bt * 60 : 0;
@@ -822,7 +823,7 @@ static void reban_narrowed(bot_state_t *state, chan_t *c, const char *lifted, bo
       chancfg_bot_ban(state, c->name, mask, a->expires, "", "auto ban (narrowed)", false);
     char who[80];
     if (ban_set(state, c, mask, "auto ban (narrowed)", who, sizeof(who)) == BS_SENT)
-      snprintf(a->mask, sizeof(a->mask), "%s", mask);
+      usnprintf(a->mask, sizeof(a->mask), "%s", mask);
     else
       memset(a, 0, sizeof(*a));
     return;
@@ -932,7 +933,7 @@ static void exec_limit(bot_state_t *state, chan_t *c) {
       recent_key(state, c, "limit", "", RECENT_MODE_MS))
     return;
   char det[32];
-  snprintf(det, sizeof(det), "+l %ld", want);
+  usnprintf(det, sizeof(det), "+l %ld", want);
   irc_printf(state, "MODE %s +l %ld\r\n", c->name, want);
   hub_client_chan_event(state, c->name, "limit", c->name, det);
 }
@@ -986,9 +987,9 @@ static bool job_submit_held(bot_state_t *state, chan_t *c, job_act_t act,
   memset(slot, 0, sizeof(*slot));
   slot->used = true;
   slot->act = (uint8_t)act;
-  snprintf(slot->chan, sizeof(slot->chan), "%s", c->name);
-  snprintf(slot->target, sizeof(slot->target), "%s", target);
-  snprintf(slot->reason, sizeof(slot->reason), "%s", reason ? reason : "");
+  usnprintf(slot->chan, sizeof(slot->chan), "%s", c->name);
+  usnprintf(slot->target, sizeof(slot->target), "%s", target);
+  usnprintf(slot->reason, sizeof(slot->reason), "%s", reason ? reason : "");
   slot->created_ms = now_ms();
   slot->hold_ms = hold_ms > 0 ? hold_ms : 0;
   return true;
@@ -1091,15 +1092,15 @@ bool chanenf_admin_kick(bot_state_t *state, const char *chan, const char *nick,
   else if (!no && entry_authorised(state, c->name, e))
     no = "protected"; /* a bot (this one too) or an authorised user */
   if (no) {
-    snprintf(detail, detail_size, "%s", no);
+    usnprintf(detail, detail_size, "%s", no);
     return false;
   }
   char nk[MAX_MEMBER_NICK];
-  snprintf(nk, sizeof(nk), "%s", e->nick);
+  usnprintf(nk, sizeof(nk), "%s", e->nick);
   log_message(L_INFO, state, "[CHANREQ] Kicking %s from %s (picked by the hub)\n", nk,
               c->name);
   act_kick(state, c, nk, reason && reason[0] ? reason : "kicked");
-  snprintf(detail, detail_size, "KICK sent");
+  usnprintf(detail, detail_size, "KICK sent");
   return true;
 }
 
@@ -1107,7 +1108,7 @@ bool chanenf_admin_ban(bot_state_t *state, const char *chan, const char *mask,
                        char *detail, size_t detail_size) {
   chan_t *c = chan ? channel_find(state, chan) : NULL;
   if (!c || c->status != C_IN || !c->i_am_opped) {
-    snprintf(detail, detail_size, "%s", !c || c->status != C_IN ? "not in channel" : "not opped");
+    usnprintf(detail, detail_size, "%s", !c || c->status != C_IN ? "not in channel" : "not opped");
     return false;
   }
   /* the listed record's reason and sticky flag, as the sweep uses them */
@@ -1117,7 +1118,7 @@ bool chanenf_admin_ban(bot_state_t *state, const char *chan, const char *mask,
     const cfg_ban_t *b = &state->cfg_bans[i];
     if (b->active && irc_casecmp(b->mask, mask) == 0 &&
         (strcmp(b->chan, "*") == 0 || irc_casecmp(b->chan, c->name) == 0)) {
-      if (b->reason[0]) snprintf(reason, sizeof(reason), "%s", b->reason);
+      if (b->reason[0]) usnprintf(reason, sizeof(reason), "%s", b->reason);
       sticky = strchr(b->flags, 's') != NULL;
       break;
     }
@@ -1127,20 +1128,20 @@ bool chanenf_admin_ban(bot_state_t *state, const char *chan, const char *mask,
    * about the ban, not this bot, so the hub tries no other */
   if (!sticky && chancfg_get(state, c, CS_DYNAMICBANS) && !live_has_ban(c, mask) &&
       unauth_match(state, c, mask, NULL, 0, NULL) == 0) {
-    snprintf(detail, detail_size, "dynamic");
+    usnprintf(detail, detail_size, "dynamic");
     return false;
   }
   char who[80] = "";
   ban_set_t r = ban_set(state, c, mask, reason, who, sizeof(who));
   switch (r) {
-  case BS_SENT:    snprintf(detail, detail_size, "MODE +b sent"); break;
-  case BS_LIVE:    snprintf(detail, detail_size, "already set"); break;
-  case BS_RECENT:  snprintf(detail, detail_size, "just set"); break;
-  case BS_NOOP:    snprintf(detail, detail_size, "not a valid mask"); break;
-  case BS_FULL:    snprintf(detail, detail_size, "the channel ban list is full"); break;
-  case BS_HITS:    snprintf(detail, detail_size, "it would hit %.60s", who); break;
+  case BS_SENT:    usnprintf(detail, detail_size, "MODE +b sent"); break;
+  case BS_LIVE:    usnprintf(detail, detail_size, "already set"); break;
+  case BS_RECENT:  usnprintf(detail, detail_size, "just set"); break;
+  case BS_NOOP:    usnprintf(detail, detail_size, "not a valid mask"); break;
+  case BS_FULL:    usnprintf(detail, detail_size, "the channel ban list is full"); break;
+  case BS_HITS:    usnprintf(detail, detail_size, "it would hit %.*s", uprec(who, 60), who); break;
   case BS_OVERLAP: /* who is empty when the refusal was cached */
-    snprintf(detail, detail_size, "it overlaps %.60s", who[0] ? who : "a bot or an authorised user");
+    usnprintf(detail, detail_size, "it overlaps %.*s", uprec(who[0] ? who : "a bot or an authorised user", 60), who[0] ? who : "a bot or an authorised user");
     break;
   }
   if (r == BS_SENT || r == BS_LIVE || r == BS_RECENT) {
@@ -1230,7 +1231,7 @@ void chanenf_on_nick(bot_state_t *state, const char *old_nick,
     }
     const char *bang = strchr(e->hostmask, '!');
     char mask[MAX_MASK_LEN];
-    if (bang && snprintf(mask, sizeof(mask), "%s%s", new_nick, bang) <
+    if (bang && usnprintf(mask, sizeof(mask), "%s%s", new_nick, bang) <
                     (int)sizeof(mask)) {
       /* a stale entry under the new name -- but a case-only change (Bob ->
        * bob) names the same entry, which is renamed in place */
@@ -1238,8 +1239,8 @@ void chanenf_on_nick(bot_state_t *state, const char *old_nick,
         rremove(c, new_nick);
       e = rfind(c, old_nick);
       if (e) {
-        snprintf(e->nick, sizeof(e->nick), "%s", new_nick);
-        snprintf(e->hostmask, sizeof(e->hostmask), "%s", mask);
+        usnprintf(e->nick, sizeof(e->nick), "%s", new_nick);
+        usnprintf(e->hostmask, sizeof(e->hostmask), "%s", mask);
         e->auth_gen = 0;
         chanflood_event(state, c->name, mask, FL_NICK, false);
       }
@@ -1416,7 +1417,7 @@ static void sweep_kicks(bot_state_t *state, chan_t *c,
   for (int h = 0; h < n && h < MAX_ROSTER_SIZE && *kicks < ENF_KICKS_PER_SWEEP;
        h++) {
     char nk[MAX_MEMBER_NICK];
-    snprintf(nk, sizeof(nk), "%s", hits[h]->nick);
+    usnprintf(nk, sizeof(nk), "%s", hits[h]->nick);
     if (recent_peek(state, c, "kick", nk, RECENT_ACT_MS))
       continue;
     (*kicks)++;
@@ -1441,7 +1442,7 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
     for (int i = 0; i < c->ban_count; i++) {
       if (strlen(c->bans[i].mask) > BAN_MASK_MAX)
         continue;
-      snprintf(bm, sizeof(bm), "%s", c->bans[i].mask);
+      usnprintf(bm, sizeof(bm), "%s", c->bans[i].mask);
       if (ban_hits_authorised(state, c, bm))
         job_submit(state, c, JA_UNBAN, bm, "protectops");
     }
@@ -1468,8 +1469,8 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
     if (!safe_token(r->mask, BAN_MASK_MAX))
       continue;
     char rreason[BAN_REASON_MAX + 1];
-    snprintf(bm, sizeof(bm), "%s", r->mask);
-    snprintf(rreason, sizeof(rreason), "%s", r->reason);
+    usnprintf(bm, sizeof(bm), "%s", r->mask);
+    usnprintf(rreason, sizeof(rreason), "%s", r->reason);
     bool sticky = strchr(r->flags, 's') != NULL;
     /* t moves when act_ban grows the table: read it now, before any job */
     ban_track_t *t = track_get(state, c->name, bm, now);
@@ -1520,8 +1521,8 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
       continue;
     if (live_has_ban(c, b->mask)) {
       char why[16];
-      snprintf(why, sizeof(why), "%s", b->active ? "expired" : "removed");
-      snprintf(bm, sizeof(bm), "%s", b->mask);
+      usnprintf(why, sizeof(why), "%s", b->active ? "expired" : "removed");
+      usnprintf(bm, sizeof(bm), "%s", b->mask);
       job_submit(state, c, JA_UNBAN, bm, why);
     }
   }
@@ -1534,7 +1535,7 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
       const roster_entry_t *hits[MAX_ROSTER_SIZE];
       if (!safe_token(c->bans[i].mask, BAN_MASK_MAX))
         continue;
-      snprintf(bm, sizeof(bm), "%s", c->bans[i].mask);
+      usnprintf(bm, sizeof(bm), "%s", c->bans[i].mask);
       bool auth_hit;
       int nhit = unauth_match(state, c, bm, hits, MAX_ROSTER_SIZE, &auth_hit);
       if (nhit == 0 || auth_hit)
@@ -1570,7 +1571,7 @@ static void chan_sweep(bot_state_t *state, chan_t *c, time_t now) {
         char nk[MAX_MEMBER_NICK];
         if (entry_authorised(state, c->name, e))
           continue;
-        snprintf(nk, sizeof(nk), "%s", e->nick);
+        usnprintf(nk, sizeof(nk), "%s", e->nick);
         if (e->is_op)
           job_submit(state, c, JA_DEOP, nk, "bitch");
         if (has_h && e->is_halfop)

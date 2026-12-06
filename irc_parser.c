@@ -3,6 +3,7 @@
 #include <strings.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 // [UPDATED] Helper to handle mode changes securely + immediate Op Recovery.
 // True when a managed channel's learned key / +k+i changed (K|, to be pushed).
@@ -13,7 +14,7 @@ static bool channel_handle_mode_change(bot_state_t *state, const char *channel,
     return false;
   /* What this MODE shows of the key and +k/+i: learned (K|) at the end. */
   char seen_key[MAX_KEY];
-  snprintf(seen_key, sizeof(seen_key), "%s", c->key);
+  usnprintf(seen_key, sizeof(seen_key), "%s", c->key);
   int seen_modes = (int)c->modes;
   /* Only a MODE that sets or clears k or i is something seen: anything else
    * would stamp this bot's own (possibly stale) copy of the key as learned. */
@@ -23,7 +24,7 @@ static bool channel_handle_mode_change(bot_state_t *state, const char *channel,
    * their own copy of the arguments: this function tokenises args in place. */
   if (!args || strlen(args) < 1024) {
     char live_args[1024];
-    snprintf(live_args, sizeof(live_args), "%s", args ? args : "");
+    usnprintf(live_args, sizeof(live_args), "%s", args ? args : "");
     chanlive_apply(state, c, modes, live_args, false);
   }
 
@@ -162,7 +163,7 @@ static bool update_own_hostmask(bot_state_t *state, const char *mask) {
   if (strcmp(state->actual_hostname, mask) == 0)
     return false; // unchanged — nothing to push
 
-  snprintf(state->actual_hostname, sizeof(state->actual_hostname), "%s", mask);
+  usnprintf(state->actual_hostname, sizeof(state->actual_hostname), "%s", mask);
   state->actual_hostname_ts = time(NULL);
   log_message(L_INFO, state, "[INFO] My hostmask is now: %s\n",
               state->actual_hostname);
@@ -206,7 +207,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
   }
 
   char line_copy[MAX_BUFFER];
-  snprintf(line_copy, sizeof(line_copy), "%s", line);
+  usnprintf(line_copy, sizeof(line_copy), "%s", line);
 
   char *prefix = NULL, *command = NULL, *params = NULL;
   char *p = line_copy;
@@ -247,7 +248,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     (void)strtok_r(params, " ", &saveptr_irc); /* our nick */
     char *server_name = strtok_r(NULL, " ", &saveptr_irc);
     if (server_name) {
-      snprintf(state->actual_server_name, sizeof(state->actual_server_name),
+      usnprintf(state->actual_server_name, sizeof(state->actual_server_name),
                "%s", server_name);
     }
   }
@@ -266,7 +267,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
       size_t nlen = sp ? (size_t)(sp - params) : strlen(params);
       if (nlen >= sizeof(state->current_nick)) {
         char long_nick[MAX_MEMBER_NICK];
-        snprintf(long_nick, sizeof(long_nick), "%.*s", (int)nlen, params);
+        usnprintf(long_nick, sizeof(long_nick), "%.*s", (int)nlen, params);
         irc_nick_overlong(state, long_nick);
       } else if (nlen > 0) {
         state->overlong_nick[0] = '\0';
@@ -285,7 +286,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
                         "[INFO] Server registered me as %s (was %s)\n",
                         srv_nick,
                         state->current_nick[0] ? state->current_nick : "unset");
-          snprintf(state->current_nick, sizeof(state->current_nick), "%s",
+          usnprintf(state->current_nick, sizeof(state->current_nick), "%s",
                    srv_nick);
           state->current_nick_ts = time(NULL);
           if (state->hub_connected && state->hub_authenticated)
@@ -321,7 +322,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
       if (refused && strcmp(command, "432") == 0 &&
           irc_casecmp(refused, state->target_nick) == 0 &&
           irc_casecmp(state->nick_refused, refused) != 0) {
-        snprintf(state->nick_refused, sizeof(state->nick_refused), "%s",
+        usnprintf(state->nick_refused, sizeof(state->nick_refused), "%s",
                  state->target_nick);
         log_message(L_INFO, state,
                     "[INFO] Server refuses nick '%s' (432: %s); not retrying "
@@ -372,7 +373,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
       chan_t *c = channel_find(state, chan_name);
       if (c) {
         c->status = C_OUT;
-        snprintf(c->out_why, sizeof(c->out_why), "banned");
+        usnprintf(c->out_why, sizeof(c->out_why), "banned");
         if (c->is_managed) {
           log_message(L_INFO, state,
                       "[474] Banned from %s, requesting unban\n", chan_name);
@@ -388,7 +389,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     if (chan_name) {
       chan_t *c = channel_find(state, chan_name);
       if (c) {
-        snprintf(c->out_why, sizeof(c->out_why), "key");
+        usnprintf(c->out_why, sizeof(c->out_why), "key");
         c->status = C_OUT;
         if (c->is_managed) {
           log_message(L_INFO, state,
@@ -449,7 +450,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     strtok_r(params, " ", &saveptr_irc);
     char *chan_name = strtok_r(NULL, " ", &saveptr_irc);
     chan_t *c = chan_name ? channel_find(state, chan_name) : NULL;
-    if (c) snprintf(c->out_why, sizeof(c->out_why), "full");
+    if (c) usnprintf(c->out_why, sizeof(c->out_why), "full");
   } else if (strcmp(command, "405") == 0) {
     /* ERR_TOOMANYCHANNELS: server channel limit reached; stop retrying this channel */
     strtok_r(params, " ", &saveptr_irc);
@@ -458,7 +459,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
       chan_t *c = channel_find(state, chan_name);
       if (c) {
         c->join_disabled = true;
-        snprintf(c->out_why, sizeof(c->out_why), "disabled");
+        usnprintf(c->out_why, sizeof(c->out_why), "disabled");
         log_message(L_INFO, state,
                     "[405] Channel limit reached, disabling join retry: %s\n",
                     chan_name);
@@ -470,7 +471,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     char *chan_name = strtok_r(NULL, " ", &saveptr_irc);
     if (chan_name) {
       chan_t *c = channel_find(state, chan_name);
-      if (c) snprintf(c->out_why, sizeof(c->out_why), "invite");
+      if (c) usnprintf(c->out_why, sizeof(c->out_why), "invite");
       if (c && c->is_managed) {
         log_message(L_INFO, state,
                     "[473] Channel %s is invite-only, requesting invite\n",
@@ -482,7 +483,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
   // [MODIFIED] Robust MODE Parsing + Immediate Op Recovery
   else if (strcmp(command, "MODE") == 0 && params) {
     char params_copy[MAX_BUFFER];
-    snprintf(params_copy, sizeof(params_copy), "%s", params);
+    usnprintf(params_copy, sizeof(params_copy), "%s", params);
     irc_untrail(params_copy); /* "MODE #c +o :nick" / "MODE #c :+nt" */
 
     char *target = strtok_r(params_copy, " ", &saveptr_irc);
@@ -494,7 +495,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
        * pass gets its own copy.  An oversized one is skipped (fail closed). */
       char enf_args[1024];
       bool enf_ok = !args || strlen(args) < sizeof(enf_args);
-      snprintf(enf_args, sizeof(enf_args), "%s", args ? args : "");
+      usnprintf(enf_args, sizeof(enf_args), "%s", args ? args : "");
       bool learned = channel_handle_mode_change(state, target, modes, args);
       if (enf_ok)
         chanenf_on_mode(state, target, prefix, modes, enf_args);
@@ -544,7 +545,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
      * nick!ident@host every peer stores in trusted_bots[]. */
     if (irc_casecmp(nick, state->current_nick) == 0) {
       char self_mask[MAX_MASK_LEN];
-      snprintf(self_mask, sizeof(self_mask), "%s!%s@%s", nick, ident, host);
+      usnprintf(self_mask, sizeof(self_mask), "%s!%s@%s", nick, ident, host);
       bool pushed = update_own_hostmask(state, self_mask);
       join_gate_own_mask(state, self_mask, pushed);
     }
@@ -572,7 +573,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
       /* add, or replace the entry a JOIN already made (chanenf.c keeps the
        * roster current between WHOs) */
       char who[MAX_MASK_LEN];
-      if (snprintf(who, sizeof(who), "%s!%s@%s", nick, ident, host) <
+      if (usnprintf(who, sizeof(who), "%s!%s@%s", nick, ident, host) <
           (int)sizeof(who))
         chanenf_roster_set(c, nick, who, is_op, is_halfop, is_voice);
     }
@@ -617,8 +618,8 @@ void parser_handle_line(bot_state_t *state, char *line) {
     log_message(L_DEBUG, state, "[OP-REQ] trusted_bot_count=%d\n",
                 state->trusted_bot_count);
     for (int i = 0; i < state->trusted_bot_count; i++) {
-      log_message(L_DEBUG, state, "[OP-REQ] trusted_bots[%d]: %s|%s%s\n", i,
-                  state->trusted_bots[i].mask, state->trusted_bots[i].uuid,
+      log_message(L_DEBUG, state, "[OP-REQ] trusted_bots[%d]: %s %s%s\n", i,
+                  bot_who(state, 'b', state->trusted_bots[i].uuid), state->trusted_bots[i].mask,
                   state->trusted_bots[i].has_pub ? "" : " (no key)");
     }
 
@@ -731,7 +732,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
       char src_nuh[MAX_MASK_LEN];
       src_nuh[0] = '\0';
       if (user && host &&
-          snprintf(src_nuh, sizeof(src_nuh), "%s!%s@%s", nick, user, host) >=
+          usnprintf(src_nuh, sizeof(src_nuh), "%s!%s@%s", nick, user, host) >=
               (int)sizeof(src_nuh))
         src_nuh[0] = '\0';
       if (msg_len >= 2 && message[0] == '\001' && message[msg_len - 1] == '\001') {
@@ -777,7 +778,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
         size_t nl = strlen(nick);
         bool services = nl >= 4 && strcasecmp(nick + nl - 4, "Serv") == 0;
         if (!services &&
-            snprintf(src_nuh, sizeof(src_nuh), "%s!%s@%s", nick, user, host) <
+            usnprintf(src_nuh, sizeof(src_nuh), "%s!%s@%s", nick, user, host) <
                 (int)sizeof(src_nuh))
           botflood_msg(state, src_nuh);
       }
@@ -827,7 +828,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
         c->roster_count = 0;
         c->i_am_opped = false;
         channel_live_reset(c);
-        snprintf(state->who_request_channel, sizeof(state->who_request_channel),
+        usnprintf(state->who_request_channel, sizeof(state->who_request_channel),
                  "%s", c->name);
         c->last_who_request = time(NULL);
         irc_printf(state, "WHO %s\r\n", c->name);
@@ -873,7 +874,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     }
   } else if (strcmp(command, "KICK") == 0 && params) {
     char params_copy[MAX_BUFFER];
-    snprintf(params_copy, sizeof(params_copy), "%s", params);
+    usnprintf(params_copy, sizeof(params_copy), "%s", params);
 
     char *chan_name = strtok_r(params_copy, " ", &saveptr_irc);
     char *kicked_nick = strtok_r(NULL, " ", &saveptr_irc);
@@ -884,7 +885,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
       chan_t *c = channel_find(state, chan_name);
       if (c) {
         c->status = C_OUT;
-        snprintf(c->out_why, sizeof(c->out_why), "kicked");
+        usnprintf(c->out_why, sizeof(c->out_why), "kicked");
         c->i_am_opped = false;
         channel_live_reset(c);
       }
@@ -906,7 +907,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     } else if (me) {
       state->overlong_nick[0] = '\0';
       state->overlong_since = 0;
-      snprintf(state->current_nick, sizeof(state->current_nick), "%s", new_nick);
+      usnprintf(state->current_nick, sizeof(state->current_nick), "%s", new_nick);
       state->current_nick_ts = time(NULL);
 
       /* Push nick change as a targeted delta immediately. */

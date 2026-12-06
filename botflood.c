@@ -22,6 +22,7 @@
 #include <time.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 static bool host_key(const char *nuh, char *out, size_t out_size) {
   const char *bang = nuh ? strchr(nuh, '!') : NULL;
@@ -103,7 +104,7 @@ static bool ignore_add(bot_state_t *state, const char *key, long long now_ms) {
   if (!slot)
     return false;
   if (strcmp(slot->key, key) != 0) {
-    snprintf(slot->key, sizeof(slot->key), "%s", key);
+    usnprintf(slot->key, sizeof(slot->key), "%s", key);
     slot->since_ms = now_ms;
   }
   slot->until_ms = now_ms + ignore_ms(state);
@@ -127,7 +128,7 @@ static host_flood_t *host_slot(bot_state_t *state, const char *host,
   }
   host_flood_t *h = free_slot ? free_slot : oldest;
   memset(h, 0, sizeof(*h));
-  snprintf(h->host, sizeof(h->host), "%s", host);
+  usnprintf(h->host, sizeof(h->host), "%s", host);
   h->last_ms = now_ms;
   return h;
 }
@@ -153,7 +154,7 @@ static int host_flood_at(bot_state_t *state, const char *nuh, bool authorised,
               what, n, s, host, (long)chancfg_get(state, NULL, CS_IGNORETIME));
   if (ignore_add(state, host, now_ms)) {
     char detail[96];
-    snprintf(detail, sizeof(detail), "%s flood %d:%d, ignored %ld min", what, n,
+    usnprintf(detail, sizeof(detail), "%s flood %d:%d, ignored %ld min", what, n,
              s, (long)chancfg_get(state, NULL, CS_IGNORETIME));
     emit_ignore(state, host, detail);
   }
@@ -195,7 +196,7 @@ int botflood_cmd_at(bot_state_t *state, const user_record_t *who,
   if (!who || !who->uuid[0])
     return BF_OK;
   char key[IGNORE_KEY_MAX];
-  snprintf(key, sizeof(key), "u:%s", who->uuid);
+  usnprintf(key, sizeof(key), "u:%s", who->uuid);
   if (ignore_find(state, key, now_ms))
     return BF_IGNORE;
   int n, s;
@@ -218,7 +219,7 @@ int botflood_cmd_at(bot_state_t *state, const user_record_t *who,
   if (!slot) {
     slot = free_slot ? free_slot : oldest;
     memset(slot, 0, sizeof(*slot));
-    snprintf(slot->uuid, sizeof(slot->uuid), "%s", who->uuid);
+    usnprintf(slot->uuid, sizeof(slot->uuid), "%s", who->uuid);
   }
   slot->last_ms = now_ms;
   if (slot->w.count <= 0 || now_ms - slot->w.start_ms >= (long long)s * 1000) {
@@ -254,7 +255,7 @@ int botflood_cmd(bot_state_t *state, const user_record_t *who, const char *nick)
                       "dropped.\r\n", nick);
   if (r == BF_IGNORE_NEW && who) {
     char detail[96];
-    snprintf(detail, sizeof(detail), "command flood, ignored %ld min",
+    usnprintf(detail, sizeof(detail), "command flood, ignored %ld min",
              (long)chancfg_get(state, NULL, CS_IGNORETIME));
     emit_ignore(state, who->name, detail);
   }

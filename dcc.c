@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 #define DCC_OUTBUF_START 4096
 
@@ -171,7 +172,7 @@ void dcc_offer(bot_state_t *state, const char *nick, const char *user_host,
       }
     }
     if (is_v4)
-      snprintf(ip, sizeof(ip), "%lu", (unsigned long)ntohl(v4));
+      usnprintf(ip, sizeof(ip), "%lu", (unsigned long)ntohl(v4));
   }
   if (!ip[0]) {
     irc_printf(state, "PRIVMSG %s :Error: cannot offer a DCC chat right now "
@@ -214,11 +215,11 @@ void dcc_offer(bot_state_t *state, const char *nick, const char *user_host,
   s->fd = -1;
   s->token = token;
   s->phase_since = time(NULL);
-  snprintf(s->nick, sizeof(s->nick), "%s", nick);
-  snprintf(s->botnick, sizeof(s->botnick), "%s", state->current_nick);
-  snprintf(s->user_host, sizeof(s->user_host), "%s", user_host);
-  snprintf(s->uuid, sizeof(s->uuid), "%s", who->uuid);
-  snprintf(s->name, sizeof(s->name), "%s", who->name);
+  usnprintf(s->nick, sizeof(s->nick), "%s", nick);
+  usnprintf(s->botnick, sizeof(s->botnick), "%s", state->current_nick);
+  usnprintf(s->user_host, sizeof(s->user_host), "%s", user_host);
+  usnprintf(s->uuid, sizeof(s->uuid), "%s", who->uuid);
+  usnprintf(s->name, sizeof(s->name), "%s", who->name);
 
   irc_printf(state, "PRIVMSG %s :\001DCC CHAT chat %s 0 %lu\001\r\n", nick, ip,
              (unsigned long)token);
@@ -360,7 +361,7 @@ void dcc_handle_ctcp(bot_state_t *state, const char *user_host,
   int nf = 0;
   bool shape_ok = strlen(ctcp) < sizeof(buf);
   if (shape_ok) {
-    snprintf(buf, sizeof(buf), "%s", ctcp);
+    usnprintf(buf, sizeof(buf), "%s", ctcp);
     char *sp;
     for (char *t = strtok_r(buf, " ", &sp); t; t = strtok_r(NULL, " ", &sp)) {
       if (nf == 6) {
@@ -407,10 +408,10 @@ void dcc_handle_ctcp(bot_state_t *state, const char *user_host,
   if (!port_digits || port < DCC_MIN_PORT || port > 65535) {
     char why[128];
     if (port_digits)
-      snprintf(why, sizeof(why), "port %lu is not allowed (use %d-65535).",
+      usnprintf(why, sizeof(why), "port %lu is not allowed (use %d-65535).",
                port, DCC_MIN_PORT);
     else
-      snprintf(why, sizeof(why), "your client's reply has no valid port.");
+      usnprintf(why, sizeof(why), "your client's reply has no valid port.");
     dcc_give_up(state, s, why);
     return;
   }
@@ -428,13 +429,13 @@ void dcc_handle_ctcp(bot_state_t *state, const char *user_host,
                        ? (const void *)&((struct sockaddr_in *)&ss)->sin_addr
                        : (const void *)&((struct sockaddr_in6 *)&ss)->sin6_addr;
   inet_ntop(ss.ss_family, ap, host, sizeof(host));
-  snprintf(s->peer, sizeof(s->peer), "%s port %lu", host, port);
+  usnprintf(s->peer, sizeof(s->peer), "%s port %lu", host, port);
 
   int err = 0;
   int fd = dcc_connect(state, &ss, ss_len, &err);
   if (fd < 0) {
     char why[160];
-    snprintf(why, sizeof(why), "connecting to %s failed: %s.", s->peer,
+    usnprintf(why, sizeof(why), "connecting to %s failed: %s.", s->peer,
              strerror(err));
     dcc_give_up(state, s, why);
     return;
@@ -463,7 +464,7 @@ static void dcc_on_connect(bot_state_t *state, dcc_session_t *s) {
   }
   if (soerr != 0) {
     char why[200];
-    snprintf(why, sizeof(why), "connecting to %s failed: %s. Check that your "
+    usnprintf(why, sizeof(why), "connecting to %s failed: %s. Check that your "
                                "firewall lets that port in.", s->peer,
              strerror(soerr));
     dcc_give_up(state, s, why);
@@ -474,7 +475,7 @@ static void dcc_on_connect(bot_state_t *state, dcc_session_t *s) {
   log_message(L_INFO, state, "[DCC] Chat open with %s (%s) at %s\n", s->name,
               s->user_host, s->peer);
   char line[400];
-  snprintf(line, sizeof(line),
+  usnprintf(line, sizeof(line),
            "%s: DCC chat open for %s. Type commands here or use /botcmd %s "
            "<command> (the client script seals both); the replies come back "
            "here. Anything that is not a sealed command closes this chat. "
@@ -582,7 +583,7 @@ void dcc_check_timeouts(bot_state_t *state) {
     } else if (s->phase == DCC_CONNECTING &&
                now - s->phase_since > DCC_CONNECT_TIMEOUT) {
       char why[200];
-      snprintf(why, sizeof(why), "connecting to %s timed out. Check that "
+      usnprintf(why, sizeof(why), "connecting to %s timed out. Check that "
                                  "your firewall lets that port in.", s->peer);
       dcc_give_up(state, s, why);
     } else if (s->phase == DCC_OPEN &&

@@ -3,6 +3,7 @@
 #include <time.h> // Ensure time() is available
 
 #include "bot.h"
+#include "utf8_cut.h"
 #include "glob_overlap.h"
 
 /* Shared with the channel-access code, which matches a requester's hostmask
@@ -101,13 +102,13 @@ void auth_mark_used(bot_state_t *state, user_record_t *u, int mask_idx,
 static void strip_ident_tilde(const char *in, char *out, size_t out_size) {
   const char *bang = strchr(in, '!');
   if (!bang || bang[1] != '~') {
-    snprintf(out, out_size, "%s", in);
+    usnprintf(out, out_size, "%s", in);
     return;
   }
   size_t prefix = (size_t)(bang - in) + 1; // includes '!'
-  if (prefix >= out_size) { snprintf(out, out_size, "%s", in); return; }
+  if (prefix >= out_size) { usnprintf(out, out_size, "%s", in); return; }
   memcpy(out, in, prefix);
-  snprintf(out + prefix, out_size - prefix, "%s", bang + 2); // skip '~'
+  usnprintf(out + prefix, out_size - prefix, "%s", bang + 2); // skip '~'
 }
 
 /* Two full masks are the same identity: nick!ident@host part by part, the
@@ -189,7 +190,11 @@ trusted_bot_t *auth_trusted_bot_by_uuid(bot_state_t *state, const char *uuid) {
 
 void auth_trusted_bot_nick(const trusted_bot_t *tb, char out[MAX_NICK]) {
   size_t n = strcspn(tb->mask, "!");
-  if (n >= MAX_NICK) n = MAX_NICK - 1;
+  if (n >= MAX_NICK) {
+    /* a cut nick never ends inside a UTF-8 sequence (Rust trunc) */
+    n = MAX_NICK - 1;
+    while (n > 0 && ((unsigned char)tb->mask[n] & 0xC0) == 0x80) n--;
+  }
   memcpy(out, tb->mask, n);
   out[n] = '\0';
 }
@@ -211,12 +216,12 @@ const char *bot_who(const bot_state_t *state, char kind, const char *uuid) {
     for (int i = 0; i < state->user_record_count; i++)
       if (strcmp(state->user_records[i].uuid, uuid) == 0) {
         word = state->user_records[i].type == 'a' ? "admin" : "oper";
-        snprintf(name, sizeof(name), "%s", state->user_records[i].name);
+        usnprintf(name, sizeof(name), "%s", state->user_records[i].name);
         break;
       }
   }
-  snprintf(out, BOT_WHO_MAX, "%s %.63s (%.63s)", word, name[0] ? name : "?",
-           uuid && uuid[0] ? uuid : "?");
+  usnprintf(out, BOT_WHO_MAX, "%s %.*s (%.*s)", word, uprec(name[0] ? name : "?", 63), name[0] ? name : "?",
+           uprec(uuid && uuid[0] ? uuid : "?", 63), uuid && uuid[0] ? uuid : "?");
   /* names come from the hub: no control byte reaches a log line through one */
   for (char *q = out; *q; q++)
     if ((unsigned char)*q < 0x20 || *q == 0x7f) *q = '_';
@@ -241,7 +246,7 @@ bool auth_is_trusted_bot(const bot_state_t *state, const char *user_host,
   int i = trusted_bot_index_by_host(state, user_host);
   if (i < 0) return false;
   if (uuid_out && uuid_out_size > 0)
-    snprintf(uuid_out, uuid_out_size, "%s", state->trusted_bots[i].uuid);
+    usnprintf(uuid_out, uuid_out_size, "%s", state->trusted_bots[i].uuid);
   return true;
 }
 
@@ -300,7 +305,7 @@ bool auth_mask_overlaps_authorised(const bot_state_t *state, const char *mask,
     strip_ident_tilde(state->trusted_bots[i].mask, nother, sizeof(nother));
     if (hostmask_overlap(nmask, nother)) {
       if (who && who_size)
-        snprintf(who, who_size, "bot %s", state->trusted_bots[i].mask);
+        usnprintf(who, who_size, "bot %s", state->trusted_bots[i].mask);
       return true;
     }
   }
@@ -315,7 +320,7 @@ bool auth_mask_overlaps_authorised(const bot_state_t *state, const char *mask,
       const user_record_t *ur = &state->user_records[j];
       if (strcmp(ur->uuid, mr->uuid) == 0 && user_counts_in(state, ur, chan)) {
         if (who && who_size)
-          snprintf(who, who_size, "user %s", ur->name);
+          usnprintf(who, who_size, "user %s", ur->name);
         return true;
       }
     }

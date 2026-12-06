@@ -6,7 +6,9 @@
  * its local s| list.  Either way irc_connect works over server_list[], which
  * servers_rebuild() fills from the right source. */
 #include "bot.h"
+#include "utf8_cut.h"
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <stdio.h>
@@ -88,13 +90,13 @@ int pool_format_lines(const bot_state_t *state, char *buf, size_t cap) {
   char v[POOL_N_LINE_MAX > POOL_S_LINE_MAX ? POOL_N_LINE_MAX : POOL_S_LINE_MAX];
   if (state->pool_known) {
     if (pool_net_format(&state->pool_net, v, sizeof(v)) < 0) return -1;
-    int w = snprintf(buf + off, cap - off, "N|%s|%lld\n", v, (long long)state->pool_net_ts);
+    int w = usnprintf(buf + off, cap - off, "N|%s|%lld\n", v, (long long)state->pool_net_ts);
     if (w < 0 || (size_t)w >= cap - off) return -1;
     off += (size_t)w;
   }
   for (int i = 0; i < state->pool_count; i++) {
     if (pool_srv_format(&state->pool[i].s, v, sizeof(v)) < 0) return -1;
-    int w = snprintf(buf + off, cap - off, "S|%s|%lld\n", v, (long long)state->pool[i].ts);
+    int w = usnprintf(buf + off, cap - off, "S|%s|%lld\n", v, (long long)state->pool[i].ts);
     if (w < 0 || (size_t)w >= cap - off) return -1;
     off += (size_t)w;
   }
@@ -102,7 +104,7 @@ int pool_format_lines(const bot_state_t *state, char *buf, size_t cap) {
     static char ov[POOL_R_LINE_MAX];
     pool_order_t o = state->pool_order;
     if (pool_order_format(&o, ov, sizeof(ov)) < 0) return -1;
-    int w = snprintf(buf + off, cap - off, "R|%s|0\n", ov);
+    int w = usnprintf(buf + off, cap - off, "R|%s|0\n", ov);
     if (w < 0 || (size_t)w >= cap - off) return -1;
     off += (size_t)w;
   }
@@ -124,14 +126,14 @@ int pool_eligible_count(const bot_state_t *state) {
 
 /* The dial string of an entry: always "host:port" (every entry has one). */
 static void entry_dial(const pool_srv_t *s, char *out, size_t cap) {
-  snprintf(out, cap, "%s:%d", s->host, s->port);
+  usnprintf(out, cap, "%s:%d", s->host, s->port);
 }
 
 /* Rendezvous score of (this bot, entry): with no R| order from the hubs,
  * every bot orders the pool its own way, so bots still spread out. */
 static uint64_t hrw(const char *bot_uuid, const char *entry_uuid) {
   char in[160];
-  int n = snprintf(in, sizeof(in), "%s|%s", bot_uuid, entry_uuid);
+  int n = usnprintf(in, sizeof(in), "%s|%s", bot_uuid, entry_uuid);
   unsigned char h[EVP_MAX_MD_SIZE];
   unsigned int hl = 0;
   if (n < 0 || !EVP_Digest(in, (size_t)n, h, &hl, EVP_sha256(), NULL) || hl < 8) return 0;
@@ -227,6 +229,10 @@ void servers_rebuild(bot_state_t *state) {
   int live_old = ((state->status & S_CONNECTED) || state->server_fd >= 0 || irc_dialing(state))
                      ? state->irc_server_idx
                      : -1;
+  /* An index past the old list is no slot (a zeroed state, no servers yet):
+   * otherwise "was on slot 0" fires "order" with nothing to be off (Rust's
+   * None; botlink diff 2026-12-03, seen once field 5 went out ungated). */
+  if (live_old >= old_n) live_old = -1;
   /* A pending `jump <server>` names a slot: follow its server, not its index. */
   int jump_old = state->jump_slot1 - 1;
   if (jump_old >= old_n) jump_old = -1;
@@ -294,20 +300,20 @@ void servers_rebuild(bot_state_t *state) {
    * under a connected bot, which never moves on its own): "order". */
   if (strcmp(state->irc_link, "up") == 0 && (state->status & S_CONNECTED)) {
     char was[IRC_LINK_WHY_MAX + 1];
-    snprintf(was, sizeof(was), "%s", state->irc_link_why);
+    usnprintf(was, sizeof(was), "%s", state->irc_link_why);
     const char *old_first = old_n > 0 ? old_uuid[0] : "";
     const char *new_first = n > 0 ? state->dial_uuid[0] : "";
     if (live_new == 0)
       state->irc_link_why[0] = '\0';
     else if (strcmp(old_first, new_first) != 0 || (live_old == 0 && live_new != 0))
-      snprintf(state->irc_link_why, sizeof(state->irc_link_why), "order");
+      usnprintf(state->irc_link_why, sizeof(state->irc_link_why), "order");
     if (strcmp(was, state->irc_link_why) != 0) link_send(state);
   }
   /* A local slot matched to its pool entry: the hub learns which entry the
    * link is on (it was told "-" at the dial). */
   if (live_new >= 0 && state->dial_uuid[live_new][0] &&
       strcmp(state->irc_link_entry, state->dial_uuid[live_new]) != 0) {
-    snprintf(state->irc_link_entry, sizeof(state->irc_link_entry), "%s",
+    usnprintf(state->irc_link_entry, sizeof(state->irc_link_entry), "%s",
              state->dial_uuid[live_new]);
     link_send(state);
     /* 2.5.5 A2: the NETWORK= check ran against the local slot, which has no
@@ -430,12 +436,12 @@ static bool pool_offer_local(bot_state_t *state) {
                   state->local_servers[i]);
       continue;
     }
-    snprintf(s.net_id, sizeof(s.net_id), "%s", POOL_DEFAULT_NET);
+    usnprintf(s.net_id, sizeof(s.net_id), "%s", POOL_DEFAULT_NET);
     s.weight = 1;
     s.state = POOL_OK;
     char v[POOL_S_LINE_MAX];
     if (pool_srv_format(&s, v, sizeof(v)) < 0) continue;
-    int w = snprintf(lines + off, sizeof(lines) - off, "S|%s|0\n", v);
+    int w = usnprintf(lines + off, sizeof(lines) - off, "S|%s|0\n", v);
     if (w < 0 || (size_t)w >= sizeof(lines) - off) break;
     off += (size_t)w;
     sent++;
@@ -516,12 +522,12 @@ static bool local_find(const bot_state_t *state, const char *hostport) {
 /* A pool push from this bot: refused under opt h (the hub refuses it too). */
 static bool pool_push_ok(const bot_state_t *state, char *err, size_t errcap) {
   if (is_opt_set(state, OPT_HUB_ONLY_MUTATIONS)) {
-    snprintf(err, errcap, "the server pool is managed on the hub (opt h); use the hub "
+    usnprintf(err, errcap, "the server pool is managed on the hub (opt h); use the hub "
                           "console 'server add/del'");
     return false;
   }
   if (!state->pool_hub_seen || !state->hub_authenticated) {
-    snprintf(err, errcap, "no hub link with a server pool yet");
+    usnprintf(err, errcap, "no hub link with a server pool yet");
     return false;
   }
   return true;
@@ -530,7 +536,7 @@ static bool pool_push_ok(const bot_state_t *state, char *err, size_t errcap) {
 static bool push_entry(bot_state_t *state, const pool_entry_t *e) {
   char v[POOL_S_LINE_MAX], line[POOL_S_LINE_MAX + 32];
   if (pool_srv_format(&e->s, v, sizeof(v)) < 0) return false;
-  int w = snprintf(line, sizeof(line), "S|%s|%lld\n", v, (long long)e->ts);
+  int w = usnprintf(line, sizeof(line), "S|%s|%lld\n", v, (long long)e->ts);
   return w > 0 && (size_t)w < sizeof(line) && hub_client_push_lines(state, line, (size_t)w);
 }
 
@@ -538,20 +544,20 @@ bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t err
   pool_srv_t s;
   memset(&s, 0, sizeof(s));
   if (!pool_hostport_parse(hostport, s.host, sizeof(s.host), &s.port)) {
-    snprintf(err, errcap, "'%s' is not host[:port]", hostport);
+    usnprintf(err, errcap, "'%s' is not host[:port]", hostport);
     return false;
   }
   if (state->hub_count == 0) {
     if (local_find(state, hostport)) {
-      snprintf(err, errcap, "'%s' is already listed", hostport);
+      usnprintf(err, errcap, "'%s' is already listed", hostport);
       return false;
     }
     if (state->local_server_count >= MAX_SERVERS) {
-      snprintf(err, errcap, "the server list is full (%d)", MAX_SERVERS);
+      usnprintf(err, errcap, "the server list is full (%d)", MAX_SERVERS);
       return false;
     }
     char *d = strdup(hostport);
-    if (!d) { snprintf(err, errcap, "out of memory"); return false; }
+    if (!d) { usnprintf(err, errcap, "out of memory"); return false; }
     state->local_servers[state->local_server_count++] = d;
     state->local_servers[state->local_server_count] = NULL;
     servers_rebuild(state);
@@ -559,18 +565,18 @@ bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t err
     return true;
   }
   if (!pool_push_ok(state, err, errcap)) return false;
-  snprintf(s.net_id, sizeof(s.net_id), "%s", POOL_DEFAULT_NET);
+  usnprintf(s.net_id, sizeof(s.net_id), "%s", POOL_DEFAULT_NET);
   if (!pool_srv_uuid(s.net_id, s.host, s.port, s.uuid)) {
-    snprintf(err, errcap, "'%s' is not host[:port]", hostport);
+    usnprintf(err, errcap, "'%s' is not host[:port]", hostport);
     return false;
   }
   pool_entry_t *e = pool_find(state, s.uuid);
   if (e && !e->s.deleted) {
-    snprintf(err, errcap, "'%s' is already in the pool", hostport);
+    usnprintf(err, errcap, "'%s' is already in the pool", hostport);
     return false;
   }
   if (!e && state->pool_count >= MAX_POOL_SERVERS + MAX_POOL_TOMBS) {
-    snprintf(err, errcap, "the pool is full");
+    usnprintf(err, errcap, "the pool is full");
     return false;
   }
   /* From the entry it revives, or all zero: never stack garbage. */
@@ -582,7 +588,7 @@ bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t err
   next.s.deleted = false;
   next.ts = lww_next_ts(e ? e->ts : 0);
   if (!push_entry(state, &next)) {
-    snprintf(err, errcap, "could not send it to the hub");
+    usnprintf(err, errcap, "could not send it to the hub");
     return false;
   }
   if (!e) e = &state->pool[state->pool_count++];
@@ -604,7 +610,7 @@ bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap)
       config_write_with_state_pass(state);
       return true;
     }
-    snprintf(err, errcap, "server '%s' not found", what);
+    usnprintf(err, errcap, "server '%s' not found", what);
     return false;
   }
   if (!pool_push_ok(state, err, errcap)) return false;
@@ -617,11 +623,11 @@ bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap)
       e = pool_find(state, s.uuid);
   }
   if (!e || e->s.deleted) {
-    snprintf(err, errcap, "server '%s' is not in the pool", what);
+    usnprintf(err, errcap, "server '%s' is not in the pool", what);
     return false;
   }
   if (entry_eligible(e) && pool_eligible_count(state) <= 1) {
-    snprintf(err, errcap,
+    usnprintf(err, errcap,
              "%s is the last usable server of network %s -- removing it could take all "
              "bots off IRC; add another first, or use the hub console 'server del %s force'",
              e->s.host, POOL_DEFAULT_NET, e->s.host);
@@ -631,7 +637,7 @@ bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap)
   next.s.deleted = true;
   next.ts = lww_next_ts(e->ts);
   if (!push_entry(state, &next)) {
-    snprintf(err, errcap, "could not send it to the hub");
+    usnprintf(err, errcap, "could not send it to the hub");
     return false;
   }
   *e = next;
@@ -680,7 +686,7 @@ static void netcheck_report(bot_state_t *state, const char *kind) {
     srv = "";
   }
   char payload[POOL_UUID_LEN + POOL_NET_NAME_MAX + 300];
-  snprintf(payload, sizeof(payload), "%s|%s|%s|%s", e->s.uuid, kind, state->isup.network, srv);
+  usnprintf(payload, sizeof(payload), "%s|%s|%s|%s", e->s.uuid, kind, state->isup.network, srv);
   hub_client_send_server_report(state, payload);
 }
 
@@ -700,7 +706,7 @@ static bool netproof_start(bot_state_t *state) {
   unsigned char rnd[NETPROOF_NONCE_HEX / 2];
   if (RAND_bytes(rnd, sizeof(rnd)) != 1) return false;
   for (size_t i = 0; i < sizeof(rnd); i++)
-    snprintf(state->netproof_nonce + 2 * i, 3, "%02x", rnd[i]);
+    usnprintf(state->netproof_nonce + 2 * i, 3, "%02x", rnd[i]);
   char line[400] = "ISON";
   size_t len = 4;
   for (int i = 0; i < state->trusted_bot_count; i++) {
@@ -764,9 +770,9 @@ void netproof_probe(bot_state_t *state, const char *from_nick, const char *nonce
     if (!state->netprobe_pend[i].until && slot < 0) slot = i;
   }
   if (slot < 0) return; /* busy: the prober asks others too */
-  snprintf(state->netprobe_pend[slot].nonce, sizeof(state->netprobe_pend[slot].nonce), "%s",
+  usnprintf(state->netprobe_pend[slot].nonce, sizeof(state->netprobe_pend[slot].nonce), "%s",
            nonce);
-  snprintf(state->netprobe_pend[slot].prober, sizeof(state->netprobe_pend[slot].prober), "%s",
+  usnprintf(state->netprobe_pend[slot].prober, sizeof(state->netprobe_pend[slot].prober), "%s",
            from_nick);
   state->netprobe_pend[slot].until = now + NETPROOF_WAIT;
   irc_printf(state, "WHOIS %s\r\n", from_nick);
@@ -780,11 +786,11 @@ void netproof_whois_user(bot_state_t *state, const char *nick, const char *user,
         irc_casecmp(state->netprobe_pend[i].prober, nick) != 0)
       continue;
     char seen[MAX_MASK_LEN];
-    snprintf(seen, sizeof(seen), "%s@%s", user, host);
+    usnprintf(seen, sizeof(seen), "%s@%s", user, host);
     if (strlen(user) + strlen(host) + 1 >= sizeof(seen)) continue;
     bool ok = true; /* one token, no control bytes: it goes into a ~B2 line */
     for (const char *p = seen; *p && ok; p++) ok = (unsigned char)*p > 0x20 && *p != 0x7f;
-    if (ok) snprintf(state->netprobe_pend[i].seen, sizeof(state->netprobe_pend[i].seen), "%s", seen);
+    if (ok) usnprintf(state->netprobe_pend[i].seen, sizeof(state->netprobe_pend[i].seen), "%s", seen);
   }
 }
 
@@ -810,7 +816,10 @@ void netproof_whois_server(bot_state_t *state, const char *nick, const char *ser
 /* A peer's answer: our own server, seen from a verified one, is the proof. */
 void netproof_ok(bot_state_t *state, const char *nonce, const char *server, const char *by,
                  const char *by_server, const char *seen) {
-  if (state->net_check != 3 || !nonce_ok(nonce) || strcmp(nonce, state->netproof_nonce) != 0)
+  /* the nonce is our unanswered challenge: compared in constant time */
+  if (state->net_check != 3 || !nonce_ok(nonce) ||
+      strlen(state->netproof_nonce) != NETPROOF_NONCE_HEX ||
+      CRYPTO_memcmp(nonce, state->netproof_nonce, NETPROOF_NONCE_HEX) != 0)
     return;
   if (!server || strcasecmp(server, state->actual_server_name) != 0) {
     log_message(L_INFO, state, "[POOL] %s sees me on %s, not %s: no proof\n", by,
@@ -835,9 +844,9 @@ static void netcheck_decide(bot_state_t *state) {
     if (!learned && net[0] && state->hub_count == 0) {
       /* Standalone: learn the network locally, then lock it (plan D6). */
       memset(&state->pool_net, 0, sizeof(state->pool_net));
-      snprintf(state->pool_net.net_id, sizeof(state->pool_net.net_id), "%s", POOL_DEFAULT_NET);
-      snprintf(state->pool_net.label, sizeof(state->pool_net.label), "%s", POOL_DEFAULT_NET);
-      snprintf(state->pool_net.name, sizeof(state->pool_net.name), "%s", net);
+      usnprintf(state->pool_net.net_id, sizeof(state->pool_net.net_id), "%s", POOL_DEFAULT_NET);
+      usnprintf(state->pool_net.label, sizeof(state->pool_net.label), "%s", POOL_DEFAULT_NET);
+      usnprintf(state->pool_net.name, sizeof(state->pool_net.name), "%s", net);
       state->pool_net.pace_gap = POOL_PACE_GAP_DEFAULT;
       state->pool_net_ts = time(NULL);
       state->pool_known = true;
@@ -869,7 +878,7 @@ static void netcheck_hold(bot_state_t *state) {
     server_block_t *b = &state->server_blocks[idx];
     b->kind = SB_WRONG_NET;
     b->until = time(NULL) + WRONGNET_HOLD;
-    snprintf(b->reason, sizeof(b->reason), "%s", net[0] ? net : "(no NETWORK=)");
+    usnprintf(b->reason, sizeof(b->reason), "%s", net[0] ? net : "(no NETWORK=)");
   }
   irc_printf(state, "QUIT :wrong network\r\n");
   irc_disconnect(state);
@@ -898,28 +907,27 @@ static void link_send(bot_state_t *state) {
   char payload[sizeof(((bot_state_t *)0)->irc_link_sent)];
   /* 4th field: the server's 005 NETWORK= (bot show), "-" until it is in;
    * a hub reading three fields stops before it. */
-  /* 5th field (2.5.5): why an up link is off the order's first.  Only to
-   * a 2.5.5+ hub (it sent CMD_NET_ID): a 2.5.4 hub splits four fields and
-   * would read "<network>|<why>" as a bad NETWORK=. */
+  /* 5th field (2.5.5): why an up link is off the order's first, "-" for
+   * none. */
   const char *why = strcmp(state->irc_link, "up") == 0 && state->irc_link_why[0]
                         ? state->irc_link_why
                         : "-";
-  snprintf(payload, sizeof(payload), "%s|%s|%s|%s%s%s", POOL_DEFAULT_NET,
+  usnprintf(payload, sizeof(payload), "%s|%s|%s|%s|%s", POOL_DEFAULT_NET,
            state->irc_link_entry[0] ? state->irc_link_entry : "-", state->irc_link,
            state->isup.network[0] ? state->isup.network : "-",
-           state->hub_netid_seen ? "|" : "", state->hub_netid_seen ? why : "");
+           why);
   if (strcmp(payload, state->irc_link_sent) == 0) return;
   if (hub_client_send_irc_link(state, payload))
-    snprintf(state->irc_link_sent, sizeof(state->irc_link_sent), "%s", payload);
+    usnprintf(state->irc_link_sent, sizeof(state->irc_link_sent), "%s", payload);
 }
 
 void pool_link_note(bot_state_t *state, const char *link, const char *entry) {
-  snprintf(state->irc_link, sizeof(state->irc_link), "%s", link);
+  usnprintf(state->irc_link, sizeof(state->irc_link), "%s", link);
   if (strcmp(link, "up") == 0)
-    snprintf(state->irc_link_why, sizeof(state->irc_link_why), "%s", state->dial_why);
+    usnprintf(state->irc_link_why, sizeof(state->irc_link_why), "%s", state->dial_why);
   else
     state->irc_link_why[0] = '\0';
-  if (entry) snprintf(state->irc_link_entry, sizeof(state->irc_link_entry), "%s", entry);
+  if (entry) usnprintf(state->irc_link_entry, sizeof(state->irc_link_entry), "%s", entry);
   link_send(state);
 }
 
@@ -979,7 +987,7 @@ void pool_dial_why(bot_state_t *state, int pick, bool once, int jumped, time_t n
       w = "failed";
   }
   state->jump_why = NULL;
-  snprintf(state->dial_why, sizeof(state->dial_why), "%s", w);
+  usnprintf(state->dial_why, sizeof(state->dial_why), "%s", w);
 }
 
 /* ---- server rebalance force (CMD_BOT_MOVE) ------------------------------ */

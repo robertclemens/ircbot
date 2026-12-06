@@ -19,6 +19,7 @@
 #include <strings.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 typedef struct {
   const char *name;
@@ -301,7 +302,7 @@ bool chancfg_apply_c_line(bot_state_t *state, const char *data) {
 int chancfg_format_c_line(const chan_t *c, char *buf, size_t len) {
   if (c->cfg_ts <= 0)
     return 0;
-  int w = snprintf(buf, len, "C|%s|%s|%s|%s|%lld\n", field_esc_tmp(c->name), c->cfg_modes,
+  int w = usnprintf(buf, len, "C|%s|%s|%s|%s|%lld\n", field_esc_tmp(c->name), c->cfg_modes,
                    c->cfg_settings, c->cfg_active ? "add" : "del",
                    (long long)c->cfg_ts);
   return (w < 0 || (size_t)w >= len) ? -1 : w;
@@ -332,8 +333,8 @@ bool chancfg_apply_d_line(bot_state_t *state, const char *data) {
     return false;
   if ((time_t)ts == state->net_ts) {
     char cur[C_MODES_MAX + D_SETTINGS_MAX + 2], inc[C_MODES_MAX + D_SETTINGS_MAX + 2];
-    snprintf(cur, sizeof(cur), "%s|%s", state->net_modes, state->net_settings);
-    snprintf(inc, sizeof(inc), "%s|%s", modes, sets);
+    usnprintf(cur, sizeof(cur), "%s|%s", state->net_modes, state->net_settings);
+    usnprintf(inc, sizeof(inc), "%s|%s", modes, sets);
     if (strcmp(inc, cur) <= 0)
       return false;
   }
@@ -361,7 +362,7 @@ bool chancfg_apply_d_line(bot_state_t *state, const char *data) {
 int chancfg_format_d_line(const bot_state_t *state, char *buf, size_t len) {
   if (state->net_ts <= 0)
     return 0;
-  int w = snprintf(buf, len, "D|%s|%s|%lld\n", state->net_modes,
+  int w = usnprintf(buf, len, "D|%s|%s|%lld\n", state->net_modes,
                    state->net_settings, (long long)state->net_ts);
   return (w < 0 || (size_t)w >= len) ? -1 : w;
 }
@@ -520,7 +521,7 @@ void chancfg_ban_mark_used(bot_state_t *state, const char *chan, const char *mas
 }
 
 int chancfg_format_b_line(const cfg_ban_t *b, char *buf, size_t len) {
-  int w = snprintf(buf, len, "B|%s|%s|%lld|%s|%s|%s|%s|%lld\n", field_esc_tmp(b->chan),
+  int w = usnprintf(buf, len, "B|%s|%s|%lld|%s|%s|%s|%s|%lld\n", field_esc_tmp(b->chan),
                    field_esc_tmp(b->mask), (long long)b->expires, b->flags,
                    field_esc_tmp(b->setter),
                    b->reason, b->active ? "add" : "del", (long long)b->ts);
@@ -575,9 +576,9 @@ bool chancfg_bot_ban(bot_state_t *state, const char *chan, const char *mask,
 
   cfg_ban_t b;
   memset(&b, 0, sizeof(b));
-  snprintf(b.chan, sizeof(b.chan), "%s", chan);
-  snprintf(b.mask, sizeof(b.mask), "%s", mask);
-  snprintf(b.setter, sizeof(b.setter), "%s", state->bot_uuid);
+  usnprintf(b.chan, sizeof(b.chan), "%s", chan);
+  usnprintf(b.mask, sizeof(b.mask), "%s", mask);
+  usnprintf(b.setter, sizeof(b.setter), "%s", state->bot_uuid);
   cfg_ban_t *old = ban_find(state, b.chan, b.mask);
   if (del) {
     if (!old || !old->active || strcmp(old->setter, state->bot_uuid) != 0)
@@ -599,7 +600,7 @@ bool chancfg_bot_ban(bot_state_t *state, const char *chan, const char *mask,
     b.active = true;
     b.ts = old ? lww_next_ts(old->ts) : now;
     if (flags)
-      snprintf(b.flags, sizeof(b.flags), "%s", flags);
+      usnprintf(b.flags, sizeof(b.flags), "%s", flags);
     if (reason) {
       size_t k = 0;
       for (const char *r = reason; *r && k < BAN_REASON_MAX; r++)
@@ -641,7 +642,7 @@ bool chancfg_local_c(bot_state_t *state, chan_t *c, const char *modes,
     return false;
   time_t ts = lww_next_ts(c->cfg_ts);
   char data[C_LINE_MAX + 2];
-  int w = snprintf(data, sizeof(data), "%s|%s|%s|add|%lld", field_esc_tmp(c->name), modes,
+  int w = usnprintf(data, sizeof(data), "%s|%s|%s|add|%lld", field_esc_tmp(c->name), modes,
                    settings, (long long)ts);
   if (w < 0 || (size_t)w >= sizeof(data) || !chancfg_apply_c_line(state, data))
     return false;
@@ -657,7 +658,7 @@ bool chancfg_local_d(bot_state_t *state, const char *modes,
     return false;
   time_t ts = lww_next_ts(state->net_ts);
   char data[D_LINE_MAX + 2];
-  int w = snprintf(data, sizeof(data), "%s|%s|%lld", modes, settings,
+  int w = usnprintf(data, sizeof(data), "%s|%s|%lld", modes, settings,
                    (long long)ts);
   if (w < 0 || (size_t)w >= sizeof(data) || !chancfg_apply_d_line(state, data))
     return false;
@@ -701,11 +702,11 @@ bool chancfg_local_ban(bot_state_t *state, const char *chan, const char *mask,
     b.active = false;
     b.ts = lww_next_ts(old->ts);
   } else {
-    snprintf(b.chan, sizeof(b.chan), "%s", chan);
-    snprintf(b.mask, sizeof(b.mask), "%s", mask);
-    snprintf(b.setter, sizeof(b.setter), "%s", setter);
+    usnprintf(b.chan, sizeof(b.chan), "%s", chan);
+    usnprintf(b.mask, sizeof(b.mask), "%s", mask);
+    usnprintf(b.setter, sizeof(b.setter), "%s", setter);
     if (flags)
-      snprintf(b.flags, sizeof(b.flags), "%s", flags);
+      usnprintf(b.flags, sizeof(b.flags), "%s", flags);
     size_t k = 0;
     for (const char *r = reason ? reason : ""; *r && k < BAN_REASON_MAX; r++)
       b.reason[k++] = ((unsigned char)*r < 0x20 || *r == 0x7f || *r == '|')
@@ -789,12 +790,12 @@ bool chancfg_item_help(int idx, char *def, size_t def_size, const char **what) {
     return false;
   if (idx < CS_COUNT) {
     if (CSET[idx].hi == 1)
-      snprintf(def, def_size, "%s", CSET[idx].builtin ? "on" : "off");
+      usnprintf(def, def_size, "%s", CSET[idx].builtin ? "on" : "off");
     else
-      snprintf(def, def_size, "%ld", CSET[idx].builtin);
+      usnprintf(def, def_size, "%ld", CSET[idx].builtin);
   } else {
     int k = idx - CS_COUNT;
-    snprintf(def, def_size, "%d:%d", FL_BUILTIN[k][0], FL_BUILTIN[k][1]);
+    usnprintf(def, def_size, "%d:%d", FL_BUILTIN[k][0], FL_BUILTIN[k][1]);
   }
   *what = ITEM_WHAT[idx];
   return true;
@@ -819,7 +820,7 @@ bool chancfg_settings_edit(char *settings, size_t cap, bool net,
                            size_t why_size) {
   int idx = item_index(name, net);
   if (idx < 0) {
-    snprintf(why, why_size, "unknown setting '%s'", name);
+    usnprintf(why, why_size, "unknown setting '%s'", name);
     return false;
   }
   bool drop = strcmp(value, "default") == 0;
@@ -829,13 +830,13 @@ bool chancfg_settings_edit(char *settings, size_t cap, bool net,
     if (idx < CS_COUNT) {
       long long v;
       if (!parse_ll(value, vl, &v) || v < CSET[idx].lo || v > CSET[idx].hi) {
-        snprintf(why, why_size, "%s must be %ld..%ld", name, CSET[idx].lo,
+        usnprintf(why, why_size, "%s must be %ld..%ld", name, CSET[idx].lo,
                  CSET[idx].hi);
         return false;
       }
-      snprintf(nv, sizeof(nv), "%lld", v);
+      usnprintf(nv, sizeof(nv), "%lld", v);
     } else if (idx - CS_COUNT != FL_SENDQ && strcmp(value, "off") == 0) {
-      snprintf(nv, sizeof(nv), "off");
+      usnprintf(nv, sizeof(nv), "off");
     } else {
       const char *colon = strchr(value, ':');
       long long n, sec, nlo, nhi, slo, shi;
@@ -845,14 +846,14 @@ bool chancfg_settings_edit(char *settings, size_t cap, bool net,
           !parse_ll(colon + 1, strlen(colon + 1), &sec) || n < nlo || n > nhi ||
           sec < slo || sec > shi) {
         if (off_ok)
-          snprintf(why, why_size, "%s must be N:S (N 1..1000, S 1..3600), off "
+          usnprintf(why, why_size, "%s must be N:S (N 1..1000, S 1..3600), off "
                    "or default", name);
         else
-          snprintf(why, why_size, "%s must be B:I (burst 1..100, interval "
+          usnprintf(why, why_size, "%s must be B:I (burst 1..100, interval "
                    "0..10000 ms) or default", name);
         return false;
       }
-      snprintf(nv, sizeof(nv), "%lld:%lld", n, sec);
+      usnprintf(nv, sizeof(nv), "%lld:%lld", n, sec);
     }
   }
   char out[D_SETTINGS_MAX + 64];
@@ -877,7 +878,7 @@ bool chancfg_settings_edit(char *settings, size_t cap, bool net,
     p = end + 1;
   }
   if (!drop) {
-    int w = snprintf(out + ol, sizeof(out) - ol, "%s%s=%s", ol ? "," : "", name,
+    int w = usnprintf(out + ol, sizeof(out) - ol, "%s%s=%s", ol ? "," : "", name,
                      nv);
     if (w < 0 || (size_t)w >= sizeof(out) - ol)
       goto full;
@@ -891,7 +892,7 @@ bool chancfg_settings_edit(char *settings, size_t cap, bool net,
   memcpy(settings, out, ol + 1);
   return true;
 full:
-  snprintf(why, why_size, "settings field is full");
+  usnprintf(why, why_size, "settings field is full");
   return false;
 }
 

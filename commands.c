@@ -10,25 +10,26 @@
 #include <unistd.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 /* Render an elapsed span as "0d 16h 31m 55s" for the status readout. */
 static void status_fmt_elapsed(char *buf, size_t len, time_t since) {
   long d = (long)(time(NULL) - since);
   if (since <= 0 || d < 0) d = 0;
-  snprintf(buf, len, "%ldd %ldh %ldm %lds", d / 86400, (d % 86400) / 3600,
+  usnprintf(buf, len, "%ldd %ldh %ldm %lds", d / 86400, (d % 86400) / 3600,
            (d % 3600) / 60, d % 60);
 }
 
 /* Compact duration for the bot tree: "3d4h", "16h31m", "45s".  Two units is
  * enough to judge an uptime at a glance and keeps the column narrow. */
 static void tree_fmt_uptime(char *buf, size_t len, time_t secs) {
-  if (secs <= 0) { snprintf(buf, len, "-"); return; }
+  if (secs <= 0) { usnprintf(buf, len, "-"); return; }
   long d = (long)secs / 86400, h = ((long)secs % 86400) / 3600;
   long m = ((long)secs % 3600) / 60, s = (long)secs % 60;
-  if (d)      snprintf(buf, len, "%ldd%ldh", d, h);
-  else if (h) snprintf(buf, len, "%ldh%ldm", h, m);
-  else if (m) snprintf(buf, len, "%ldm%lds", m, s);
-  else        snprintf(buf, len, "%lds", s);
+  if (d)      usnprintf(buf, len, "%ldd%ldh", d, h);
+  else if (h) usnprintf(buf, len, "%ldh%ldm", h, m);
+  else if (m) usnprintf(buf, len, "%ldm%lds", m, s);
+  else        usnprintf(buf, len, "%lds", s);
 }
 
 /* Display columns of a UTF-8 string: continuation bytes do not advance the
@@ -78,7 +79,7 @@ static void tree_prefix(char *out, size_t cap, int depth, const bool *last_at,
   }
   const char *corner = is_last ? "\xe2\x94\x94" : "\xe2\x94\x9c"; /* └ or ├ */
   const char *joint = has_kids ? "\xe2\x94\xac" : "\xe2\x94\x80"; /* ┬ or ─ */
-  int n = snprintf(out + o, cap - o, "%s\xe2\x94\x80%s ", corner, joint);
+  int n = usnprintf(out + o, cap - o, "%s\xe2\x94\x80%s ", corner, joint);
   if (n < 0 || (size_t)n >= cap - o) out[o] = '\0';
 }
 
@@ -124,9 +125,9 @@ static void bots_fmt_version(char *out, size_t cap, const char *version,
                              const char *variant) {
   const char *v = (version && version[0]) ? version : "-";
   if (variant && variant[0])
-    snprintf(out, cap, "%s (%s)", v, variant);
+    usnprintf(out, cap, "%s (%s)", v, variant);
   else
-    snprintf(out, cap, "%s", v);
+    usnprintf(out, cap, "%s", v);
 }
 
 /* Row i of the hub-pushed tree.  last_at[] carries the ancestors' last-child
@@ -146,13 +147,13 @@ static void bots_tree_row(const bot_state_t *state, int i, bool *last_at,
    * unlinked peer says so rather than looking like a healthy branch. */
   char label[TREE_NAME_MAX + 32];
   if (r->kind == 'h')
-    snprintf(label, sizeof(label), "%s%s", r->name[0] ? r->name : "(hub)",
+    usnprintf(label, sizeof(label), "%s%s", r->name[0] ? r->name : "(hub)",
              r->online ? "" : " (unlinked)");
   else {
-    snprintf(label, sizeof(label), "%s", r->name[0] ? r->name : "(unnamed)");
+    usnprintf(label, sizeof(label), "%s", r->name[0] ? r->name : "(unnamed)");
     field_unescape_inplace(label); /* a bot's nick travels escaped (plan H3) */
   }
-  snprintf(c->name, sizeof(c->name), "%s%s", prefix, label);
+  usnprintf(c->name, sizeof(c->name), "%s%s", prefix, label);
 
   /* Hubs carry a version too (HUB_VERSION, gossiped in the roster header);
    * an older hub that does not send one shows "-".  Hubs have no IRC server
@@ -171,20 +172,20 @@ static void bots_tree_row(const bot_state_t *state, int i, bool *last_at,
     up = r->uptime > LLONG_MAX - (age > 0 ? age : 0) ? LLONG_MAX
                                                       : r->uptime + (age > 0 ? age : 0);
   tree_fmt_uptime(c->uptime, sizeof(c->uptime), up);
-  snprintf(c->server, sizeof(c->server), "%s",
+  usnprintf(c->server, sizeof(c->server), "%s",
            r->kind == 'h' ? "(hub)" : (r->server[0] ? r->server : "-"));
 }
 
 /* Ad-hoc (no hub tree): this bot at the root.  Only our own row can carry a
  * version, uptime or server; nothing reports the trusted bots' to us. */
 static void bots_self_row(const bot_state_t *state, bots_row_t *c) {
-  snprintf(c->name, sizeof(c->name), "%s",
+  usnprintf(c->name, sizeof(c->name), "%s",
            state->current_nick[0] ? state->current_nick : "me");
   bots_fmt_version(c->version, sizeof(c->version), BOT_VERSION,
                    BOT_UPDATE_VARIANT);
   tree_fmt_uptime(c->uptime, sizeof(c->uptime),
                   time(NULL) - state->bot_start_time);
-  snprintf(c->server, sizeof(c->server), "%.*s", (int)sizeof(c->server) - 1,
+  usnprintf(c->server, sizeof(c->server), "%.*s", (int)sizeof(c->server) - 1,
            (state->status & S_CONNECTED) && state->actual_server_name[0]
                ? state->actual_server_name : "-");
 }
@@ -195,11 +196,11 @@ static void bots_trusted_row(const bot_state_t *state, int i, bots_row_t *c) {
   char prefix[4 * MAX_TREE_DEPTH + 16]; /* "│ " is 4 bytes a level */
   tree_prefix(prefix, sizeof(prefix), 1, NULL,
               i == state->trusted_bot_count - 1, false);
-  snprintf(c->name, sizeof(c->name), "%s%s", prefix,
+  usnprintf(c->name, sizeof(c->name), "%s%s", prefix,
            bnick[0] ? bnick : "(unnamed)");
-  snprintf(c->version, sizeof(c->version), "-");
-  snprintf(c->uptime, sizeof(c->uptime), "-");
-  snprintf(c->server, sizeof(c->server), "-");
+  usnprintf(c->version, sizeof(c->version), "-");
+  usnprintf(c->uptime, sizeof(c->uptime), "-");
+  usnprintf(c->server, sizeof(c->server), "-");
 }
 
 static void bots_widen(const bots_row_t *c, size_t *name_col, size_t *ver_col,
@@ -304,8 +305,8 @@ static size_t a2_context(unsigned char *buf, size_t cap, const char *label,
   if (!lc_copy(b, sizeof(b), botnick) || !lc_copy(u, sizeof(u), usernick))
     return 0;
   int n = extra
-      ? snprintf((char *)buf, cap, "%s%c%s%c%s%c%s", label, 0, b, 0, u, 0, extra)
-      : snprintf((char *)buf, cap, "%s%c%s%c%s", label, 0, b, 0, u);
+      ? usnprintf((char *)buf, cap, "%s%c%s%c%s%c%s", label, 0, b, 0, u, 0, extra)
+      : usnprintf((char *)buf, cap, "%s%c%s%c%s", label, 0, b, 0, u);
   return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
 }
 
@@ -343,12 +344,12 @@ static void a2_handle_auth(bot_state_t *state, const char *nick,
     log_message(L_CMD, state, "[CMD] ~A2A from %s: malformed\n", user_host);
     return;
   }
-  snprintf(tsn, sizeof(tsn), "%s", sp + 1);
+  usnprintf(tsn, sizeof(tsn), "%s", sp + 1);
 
   /* Validate "<ts>:<nonce>" by reusing the envelope parser on a copy with a
    * dummy command appended. */
   char probe[48];
-  snprintf(probe, sizeof(probe), "%s:x", tsn);
+  usnprintf(probe, sizeof(probe), "%s:x", tsn);
   time_t ts;
   uint64_t nonce;
   char *dummy;
@@ -577,7 +578,7 @@ static void log_user_command(bot_state_t *state, const char *tag,
  * port follows.  A bracketed host keeps its brackets, as the pool and the
  * dial list hold it. */
 static bool jump_host_split(const char *in, char *out, size_t cap) {
-  snprintf(out, cap, "%s", in);
+  usnprintf(out, cap, "%s", in);
   char *colon = out[0] == '[' ? strstr(out, "]:") : strrchr(out, ':');
   if (!colon) return false;
   if (out[0] == '[') colon++;
@@ -687,7 +688,7 @@ static void a2_dispatch(bot_state_t *state, const char *nick,
     }
     memcpy(state->a2r.key, rk, sizeof(state->a2r.key));
     state->a2r.aad_len = al;
-    snprintf(state->a2r.nick, sizeof(state->a2r.nick), "%s", nick);
+    usnprintf(state->a2r.nick, sizeof(state->a2r.nick), "%s", nick);
     state->a2r.seq = 0;
     state->a2r.active = true;
   }
@@ -702,7 +703,7 @@ void commands_handle_private_message(bot_state_t *state, const char *nick,
     return;
 
   char user_host[256];
-  snprintf(user_host, sizeof(user_host), "%s!%s@%s", nick, user, host);
+  usnprintf(user_host, sizeof(user_host), "%s!%s@%s", nick, user, host);
 
   log_message(L_MSG, state, "[MSG] (%s): %s\n", user_host, message);
 
@@ -794,7 +795,7 @@ static void user_key_fp(const user_record_t *u, char out[KEY_FP_LEN + 1]) {
   if (u->has_pubkey && crypto_pubkey_b64_decode(u->pubkey_b64, pub))
     crypto_key_fingerprint(pub, out);
   else
-    snprintf(out, KEY_FP_LEN + 1, "(no key)");
+    usnprintf(out, KEY_FP_LEN + 1, "(no key)");
 }
 
 /* Validate a user public-key argument: the canonical 88-char key, not held
@@ -827,7 +828,7 @@ static bool user_key_arg_ok(bot_state_t *state, const char *nick,
 
 static void set_user_key(bot_state_t *state, user_record_t *u,
                          const char *key) {
-  snprintf(u->pubkey_b64, sizeof(u->pubkey_b64), "%s", key);
+  usnprintf(u->pubkey_b64, sizeof(u->pubkey_b64), "%s", key);
   u->has_pubkey = true;
   u->timestamp = lww_next_ts(u->timestamp);
   u->last_auth_reply = 0;
@@ -901,25 +902,25 @@ static void list_users(bot_state_t *state, const char *nick, char type) {
     if (shown >= cap) { omitted++; continue; }
     char ts_buf[48];
     if (u->last_seen == 0) {
-      snprintf(ts_buf, sizeof(ts_buf), "never");
+      usnprintf(ts_buf, sizeof(ts_buf), "never");
     } else {
       struct tm *tm = gmtime(&u->last_seen);
       if (tm) strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%d %H:%M:%S UTC", tm);
-      else    snprintf(ts_buf, sizeof(ts_buf), "invalid");
+      else    usnprintf(ts_buf, sizeof(ts_buf), "invalid");
     }
     char del_tag[16] = "";
-    if (!u->is_active) snprintf(del_tag, sizeof(del_tag), " [deleted]");
+    if (!u->is_active) usnprintf(del_tag, sizeof(del_tag), " [deleted]");
     char kfp[KEY_FP_LEN + 1];
     user_key_fp(u, kfp);
     /* user_flags plan U9: an admin's flags, an oper's channels */
     char acc[300];
     if (type == 'a') {
       const char *fl = access_user_flags(state, u->uuid);
-      snprintf(acc, sizeof(acc), "%s%s", fl[0] ? "+" : "", fl[0] ? fl : "(no flags)");
+      usnprintf(acc, sizeof(acc), "%s%s", fl[0] ? "+" : "", fl[0] ? fl : "(no flags)");
     } else {
       char cl[256];
       access_user_chans(state, u->uuid, cl, sizeof(cl));
-      snprintf(acc, sizeof(acc), "%s", cl[0] ? cl : "(no channels)");
+      usnprintf(acc, sizeof(acc), "%s", cl[0] ? cl : "(no channels)");
     }
     irc_printf(state, "PRIVMSG %s :| %-*s  %s  key %s  (last seen: %s)%s\r\n",
                nick, name_w, u->name, acc, kfp, ts_buf, del_tag);
@@ -956,11 +957,11 @@ static void list_match(bot_state_t *state, const char *nick, const char *arg1) {
     }
     char ts_buf[48];
     if (u->last_seen == 0) {
-      snprintf(ts_buf, sizeof(ts_buf), "never");
+      usnprintf(ts_buf, sizeof(ts_buf), "never");
     } else {
       struct tm *tm_utc = gmtime(&u->last_seen);
       if (tm_utc) strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%d %H:%M:%S UTC", tm_utc);
-      else        snprintf(ts_buf, sizeof(ts_buf), "invalid");
+      else        usnprintf(ts_buf, sizeof(ts_buf), "invalid");
     }
     char kfp[KEY_FP_LEN + 1];
     user_key_fp(u, kfp);
@@ -974,11 +975,11 @@ static void list_match(bot_state_t *state, const char *nick, const char *arg1) {
       if (shown >= cap) { omitted++; continue; }
       char used_buf[48];
       if (m->last_used == 0) {
-        snprintf(used_buf, sizeof(used_buf), "never");
+        usnprintf(used_buf, sizeof(used_buf), "never");
       } else {
         struct tm *tm_used = gmtime(&m->last_used);
         if (tm_used) strftime(used_buf, sizeof(used_buf), "%Y-%m-%d %H:%M:%S UTC", tm_used);
-        else         snprintf(used_buf, sizeof(used_buf), "invalid");
+        else         usnprintf(used_buf, sizeof(used_buf), "invalid");
       }
       irc_printf(state, "PRIVMSG %s :|   %s  (last used: %s)\r\n",
                  nick, m->mask, used_buf);
@@ -997,12 +998,12 @@ static void list_match(bot_state_t *state, const char *nick, const char *arg1) {
       /* Found a matching bot */
       char ts_buf[48];
       if (bot_ts == 0) {
-        snprintf(ts_buf, sizeof(ts_buf), "never");
+        usnprintf(ts_buf, sizeof(ts_buf), "never");
       } else {
         time_t bts = (time_t)bot_ts;
         struct tm *tm_utc = gmtime(&bts);
         if (tm_utc) strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%d %H:%M:%S UTC", tm_utc);
-        else        snprintf(ts_buf, sizeof(ts_buf), "invalid");
+        else        usnprintf(ts_buf, sizeof(ts_buf), "invalid");
       }
       irc_printf(state, "PRIVMSG %s :| [b] %-20s  (last seen: %s)\r\n",
                  nick, bot_nick, ts_buf);
@@ -1059,9 +1060,9 @@ static bool activity_park(bot_state_t *state, const char *nick,
 
   char what[64];
   if (kind != ACTQ_MATCH) {
-    snprintf(what, sizeof(what), "users");
+    usnprintf(what, sizeof(what), "users");
   } else if (strcmp(arg, "*") == 0) {
-    snprintf(what, sizeof(what), "masks|*");
+    usnprintf(what, sizeof(what), "masks|*");
   } else {
     const user_record_t *u = NULL;
     for (int i = 0; i < state->user_record_count && !u; i++)
@@ -1069,24 +1070,24 @@ static bool activity_park(bot_state_t *state, const char *nick,
           strcasecmp(state->user_records[i].name, arg) == 0)
         u = &state->user_records[i];
     if (!u) return false; /* a trusted bot, or unknown: local only */
-    snprintf(what, sizeof(what), "masks|%s", u->uuid);
+    usnprintf(what, sizeof(what), "masks|%s", u->uuid);
   }
 
   unsigned char rnd[8];
   if (RAND_bytes(rnd, sizeof(rnd)) != 1) return false;
   char id[ACTIVITY_REQ_ID_MAX + 1];
   for (size_t i = 0; i < sizeof(rnd); i++)
-    snprintf(id + 2 * i, 3, "%02x", rnd[i]);
+    usnprintf(id + 2 * i, 3, "%02x", rnd[i]);
   char payload[128];
-  snprintf(payload, sizeof(payload), "%s|%s", id, what);
+  usnprintf(payload, sizeof(payload), "%s|%s", id, what);
   if (!hub_client_send_activity_query(state, payload)) return false;
 
   memset(q, 0, sizeof(*q));
   q->active = true;
-  snprintf(q->id, sizeof(q->id), "%s", id);
+  usnprintf(q->id, sizeof(q->id), "%s", id);
   q->kind = kind;
-  snprintf(q->arg, sizeof(q->arg), "%s", arg ? arg : "");
-  snprintf(q->nick, sizeof(q->nick), "%s", nick);
+  usnprintf(q->arg, sizeof(q->arg), "%s", arg ? arg : "");
+  usnprintf(q->nick, sizeof(q->nick), "%s", nick);
   q->dcc = state->dcc_reply;
   q->dcc_token = q->dcc ? q->dcc->token : 0;
   q->a2r = state->a2r; /* a ~A2S command's reply key; wiped when answered */
@@ -1268,7 +1269,7 @@ static void user_chan_command(bot_state_t *state, const char *nick, const char *
     return;
   }
   char chan[MAX_CHAN];
-  if (snprintf(chan, sizeof(chan), "%s%s", (arg1[0] == '#' || arg1[0] == '&') ? "" : "#",
+  if (usnprintf(chan, sizeof(chan), "%s%s", (arg1[0] == '#' || arg1[0] == '&') ? "" : "#",
                arg1) >= (int)sizeof(chan) ||
       !access_chan_name_ok(chan) || strcmp(chan, "*") == 0) {
     irc_printf(state, "PRIVMSG %s :Error: '%s' is not a channel.\r\n", nick, arg1);
@@ -1324,7 +1325,7 @@ static void nth_word(const char *line, int n, char *out, size_t cap) {
     size_t l = strcspn(p, " ");
     if (!l) break;
     if (i == n) {
-      snprintf(out, cap, "%.*s", (int)(l < cap ? l : cap - 1), p);
+      usnprintf(out, cap, "%.*s", (int)(l < cap ? l : cap - 1), p);
       return;
     }
     p += l;
@@ -1396,7 +1397,7 @@ static void help_admin_list(bot_state_t *state, const char *nick, const user_rec
                             bot_has_flag(state, me, 'o'))
                          : bot_has_flag(state, me, f);
       if (!ok) continue;
-      int w = snprintf(line + o, sizeof(line) - o, "%s%s", o ? ", " : "", c);
+      int w = usnprintf(line + o, sizeof(line) - o, "%s%s", o ? ", " : "", c);
       if (w > 0 && (size_t)w < sizeof(line) - o) o += (size_t)w;
     }
     if (o) irc_printf(state, "PRIVMSG %s : |   %s\r\n", nick, line);
@@ -1500,7 +1501,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         } else if (jparsed) {
           /* Hub-managed: an operator override to a host outside the pool,
            * dialed once and not added to it (plan §5.6). */
-          snprintf(state->jump_once, sizeof(state->jump_once), "%s", arg1);
+          usnprintf(state->jump_once, sizeof(state->jump_once), "%s", arg1);
           irc_printf(state, "QUIT :Jumping to %s...\r\n", arg1);
           irc_disconnect(state);
           state->last_irc_attempt = 0;
@@ -1533,9 +1534,9 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         return;
       }
       if (arg1[0] == '#') {
-        snprintf(channel_name, sizeof(channel_name), "%s", arg1);
+        usnprintf(channel_name, sizeof(channel_name), "%s", arg1);
       } else {
-        snprintf(channel_name, sizeof(channel_name), "#%s", arg1);
+        usnprintf(channel_name, sizeof(channel_name), "#%s", arg1);
       }
 
       if (!valid_chan_name(channel_name, strlen(channel_name))) {
@@ -1562,7 +1563,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       if (c) {
         if (arg2)
-          snprintf(c->ckey, MAX_KEY, "%s", arg2);
+          usnprintf(c->ckey, MAX_KEY, "%s", arg2);
         c->is_managed = true;      // Mark as managed for syncing
         c->timestamp = lww_next_ts(prev_ts > c->l_ts ? prev_ts : c->l_ts);
         chan_key_refresh(c);
@@ -1579,9 +1580,9 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       char channel_name[MAX_CHAN];
       if (arg1[0] == '#') {
-        snprintf(channel_name, sizeof(channel_name), "%s", arg1);
+        usnprintf(channel_name, sizeof(channel_name), "%s", arg1);
       } else {
-        snprintf(channel_name, sizeof(channel_name), "#%s", arg1);
+        usnprintf(channel_name, sizeof(channel_name), "#%s", arg1);
       }
       chan_t *c = channel_find(state, channel_name);
       if (c) {
@@ -1599,7 +1600,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
     } else if (strcasecmp(command, "op") == 0 || strcasecmp(command, "invite") == 0 ||
                strcasecmp(command, "unban") == 0 || strcasecmp(command, "key") == 0) {
       char kind[8];
-      snprintf(kind, sizeof(kind), "%s", command);
+      usnprintf(kind, sizeof(kind), "%s", command);
       for (char *k = kind; *k; k++) *k = (char)tolower((unsigned char)*k);
       user_chan_command(state, nick, user_host, auth_user, kind, arg1);
     } else if (strcasecmp(command, "+bot") == 0) {
@@ -1659,8 +1660,8 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                    nick);
         return;
       }
-      snprintf(nb.mask, sizeof(nb.mask), "%s", arg1);
-      snprintf(nb.uuid, sizeof(nb.uuid), "%s", arg2);
+      usnprintf(nb.mask, sizeof(nb.mask), "%s", arg1);
+      usnprintf(nb.uuid, sizeof(nb.uuid), "%s", arg2);
       nb.has_pub = true;
       nb.ts = time(NULL);
       state->trusted_bots[state->trusted_bot_count++] = nb;
@@ -1714,7 +1715,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       if (state->bot_start_time > 0)
         status_fmt_elapsed(uptime_str, sizeof(uptime_str), state->bot_start_time);
       else
-        snprintf(uptime_str, sizeof(uptime_str), "N/A");
+        usnprintf(uptime_str, sizeof(uptime_str), "N/A");
 
       /* Network string — include port after hostname */
       char srv_buf[300] = "N/A";
@@ -1726,12 +1727,12 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           if (colon) srv_port = atoi(colon + 1);
         }
         if (srv_port > 0)
-          snprintf(srv_buf, sizeof(srv_buf), "%s:%d", state->actual_server_name, srv_port);
+          usnprintf(srv_buf, sizeof(srv_buf), "%s:%d", state->actual_server_name, srv_port);
         else
-          snprintf(srv_buf, sizeof(srv_buf), "%s", state->actual_server_name);
+          usnprintf(srv_buf, sizeof(srv_buf), "%s", state->actual_server_name);
       } else if (state->current_server_index > 0 &&
                  state->server_list[state->current_server_index - 1]) {
-        snprintf(srv_buf, sizeof(srv_buf), "%s",
+        usnprintf(srv_buf, sizeof(srv_buf), "%s",
                  state->server_list[state->current_server_index - 1]);
       }
       const char *srv = srv_buf;
@@ -1741,12 +1742,12 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         if (state->connection_time > 0) {
           char irc_up_str[64];
           status_fmt_elapsed(irc_up_str, sizeof(irc_up_str), state->connection_time);
-          snprintf(conn_buf, sizeof(conn_buf), "CONNECTED %s", irc_up_str);
+          usnprintf(conn_buf, sizeof(conn_buf), "CONNECTED %s", irc_up_str);
         } else {
-          snprintf(conn_buf, sizeof(conn_buf), "CONNECTED");
+          usnprintf(conn_buf, sizeof(conn_buf), "CONNECTED");
         }
       } else {
-        snprintf(conn_buf, sizeof(conn_buf), "DISCONNECTED");
+        usnprintf(conn_buf, sizeof(conn_buf), "DISCONNECTED");
       }
       const char *conn_str = conn_buf;
 
@@ -1778,11 +1779,11 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       irc_printf(state, "PRIVMSG %s :| Uptime   : %s\r\n", nick, uptime_str);
       char tls_str[128];
       if (!state->is_ssl)
-        snprintf(tls_str, sizeof(tls_str), "NO");
+        usnprintf(tls_str, sizeof(tls_str), "NO");
       else if (state->irc_tls_verified)
-        snprintf(tls_str, sizeof(tls_str), "YES (verified)");
+        usnprintf(tls_str, sizeof(tls_str), "YES (verified)");
       else
-        snprintf(tls_str, sizeof(tls_str), "YES (UNVERIFIED: %s)", state->irc_tls_why);
+        usnprintf(tls_str, sizeof(tls_str), "YES (UNVERIFIED: %s)", state->irc_tls_why);
       irc_printf(state, "PRIVMSG %s :| Network  : %s (%s, TLS: %s)\r\n",
                  nick, srv, conn_str, tls_str);
 
@@ -1798,7 +1799,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                          (state->status & S_CONNECTED));
           char held[64], entry[200];
           irc_server_block_desc(state, i, held, sizeof(held));
-          snprintf(entry, sizeof(entry), "%s%s%s%s%s", is_cur ? "*" : " ", s,
+          usnprintf(entry, sizeof(entry), "%s%s%s%s%s", is_cur ? "*" : " ", s,
                    held[0] ? " (" : "", held, held[0] ? ")" : "");
           int elen = (int)strlen(entry);
           if (soff > 0 && soff + 2 + elen < (int)sizeof(srv_line) - 1) {
@@ -1822,7 +1823,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           if (!c->is_managed) continue;
           char entry[128];
           if (c->status == C_IN) {
-            snprintf(entry, sizeof(entry), "%s%s",
+            usnprintf(entry, sizeof(entry), "%s%s",
                      c->i_am_opped ? "@" : "", c->name);
             int elen = (int)strlen(entry);
             if (in_off > 0 && in_off + 2 + elen < (int)sizeof(in_buf) - 1) {
@@ -2019,7 +2020,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           say_bad_rfc_nick(state, nick, arg2);
           return;
         }
-        snprintf(state->target_nick, MAX_NICK, "%s", arg2);
+        usnprintf(state->target_nick, MAX_NICK, "%s", arg2);
         state->current_nick_ts = time(NULL);
         config_write_with_state_pass(state);
         hub_client_push_delta(state, "n", arg2, state->current_nick_ts);
@@ -2032,7 +2033,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         for (int i = 0; i < state->user_record_count; i++) {
           user_record_t *u = &state->user_records[i];
           if (u->is_active && strcasecmp(u->name, arg1) == 0) {
-            snprintf(u->name, sizeof(u->name), "%s", arg2);
+            usnprintf(u->name, sizeof(u->name), "%s", arg2);
             u->timestamp = lww_next_ts(u->timestamp);
             config_write_with_state_pass(state);
             hub_client_push_admin_delta(state);
@@ -2057,8 +2058,8 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           /* Replace the nick part of the mask (up to '!') */
           char newmask[MAX_MASK_LEN] = "";
           const char *bang = strchr(tb->mask, '!');
-          int nm = bang ? snprintf(newmask, sizeof(newmask), "%s%s", arg2, bang)
-                        : snprintf(newmask, sizeof(newmask), "%s", arg2);
+          int nm = bang ? usnprintf(newmask, sizeof(newmask), "%s%s", arg2, bang)
+                        : usnprintf(newmask, sizeof(newmask), "%s", arg2);
           if (nm < 0 || nm >= (int)sizeof(newmask)) {
             irc_printf(state, "PRIVMSG %s :Error: resulting mask too long.\r\n",
                        nick);
@@ -2067,7 +2068,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           /* Notify first: the sealed SETNICK is addressed by the bot's
            * current (old) nick, which the lookup reads from this entry. */
           bot_comms_send_command(state, arg1, "SETNICK %s", arg2);
-          snprintf(tb->mask, sizeof(tb->mask), "%s", newmask);
+          usnprintf(tb->mask, sizeof(tb->mask), "%s", newmask);
           tb->ts = time(NULL);
           config_write_with_state_pass(state);
           irc_printf(state, "PRIVMSG %s :Bot '%s' renamed to '%s' and notified.\r\n",
@@ -2227,7 +2228,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         }
       } else {
         char work[512];
-        snprintf(work, sizeof(work), "%s", acc);
+        usnprintf(work, sizeof(work), "%s", acc);
         char *save = NULL;
         bool bad = false;
         for (char *t = strtok_r(work, ",", &save); t && !bad; t = strtok_r(NULL, ",", &save)) {
@@ -2235,7 +2236,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           for (int k = 0; k < nchans; k++) dup |= irc_casecmp(chans[k], t) == 0;
           if (dup) continue;
           if (!access_chan_name_ok(t) || nchans >= 16) bad = true;
-          else snprintf(chans[nchans++], MAX_CHAN, "%s", t);
+          else usnprintf(chans[nchans++], MAX_CHAN, "%s", t);
         }
         bool star = false;
         for (int k = 0; k < nchans; k++) star |= strcmp(chans[k], "*") == 0;
@@ -2285,23 +2286,23 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       rnd[6]=(unsigned char)((rnd[6]&0x0f)|0x40); rnd[8]=(unsigned char)((rnd[8]&0x3f)|0x80);
       char new_uuid[37];
-      snprintf(new_uuid, sizeof(new_uuid),
+      usnprintf(new_uuid, sizeof(new_uuid),
                "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
                rnd[0],rnd[1],rnd[2],rnd[3],rnd[4],rnd[5],rnd[6],rnd[7],
                rnd[8],rnd[9],rnd[10],rnd[11],rnd[12],rnd[13],rnd[14],rnd[15]);
       time_t now = time(NULL);
       user_record_t *u = &state->user_records[state->user_record_count++];
       memset(u, 0, sizeof(*u));
-      snprintf(u->uuid, sizeof(u->uuid), "%s", new_uuid);
-      snprintf(u->name, sizeof(u->name), "%s", arg1);
-      snprintf(u->pubkey_b64, sizeof(u->pubkey_b64), "%s", arg2);
+      usnprintf(u->uuid, sizeof(u->uuid), "%s", new_uuid);
+      usnprintf(u->name, sizeof(u->name), "%s", arg1);
+      usnprintf(u->pubkey_b64, sizeof(u->pubkey_b64), "%s", arg2);
       u->has_pubkey = true;
       u->type = add_admin ? 'a' : 'o';
       u->is_active = true; u->timestamp = now;
       mask_record_t *m = &state->mask_records[state->mask_record_count++];
       memset(m, 0, sizeof(*m));
-      snprintf(m->uuid, sizeof(m->uuid), "%s", new_uuid);
-      snprintf(m->mask, sizeof(m->mask), "%s", arg3);
+      usnprintf(m->uuid, sizeof(m->uuid), "%s", new_uuid);
+      usnprintf(m->mask, sizeof(m->mask), "%s", arg3);
       m->is_active = true; m->timestamp = now;
       /* flags / bindings at the user's own stamp; a channel-bound oper also
        * gets its "*" del (access_migrate must never make it global) */
@@ -2316,7 +2317,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       char kfp[KEY_FP_LEN + 1];
       user_key_fp(u, kfp);
       char acc_shown[512];
-      if (add_admin) snprintf(acc_shown, sizeof(acc_shown), "flags +%s", flags);
+      if (add_admin) usnprintf(acc_shown, sizeof(acc_shown), "flags +%s", flags);
       else access_user_chans(state, new_uuid, acc_shown, sizeof(acc_shown));
       irc_printf(state, "PRIVMSG %s :%s '%s' added with mask %s (key %s), %s%s\r\n",
                  nick, add_admin ? "Admin" : "Oper", arg1, arg3, kfp,
@@ -2336,7 +2337,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         return;
       }
       char old[USER_FLAGS_MAX + 1], nw[USER_FLAGS_MAX + 1];
-      snprintf(old, sizeof(old), "%s", access_user_flags(state, t->uuid));
+      usnprintf(old, sizeof(old), "%s", access_user_flags(state, t->uuid));
       if (!access_flags_edit(old, arg2, nw, sizeof(nw)) || !nw[0]) {
         irc_printf(state, "PRIVMSG %s :Error: flags are +a (full admin) or letters from "
                           "bchou; +x-y changes some.\r\n", nick);
@@ -2496,11 +2497,11 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       if (state->mask_record_count >= MAX_USER_MASKS) {
         irc_printf(state, "PRIVMSG %s :Error: mask table full.\r\n", nick); return;
       }
-      char tum_uuid[37]; snprintf(tum_uuid, sizeof(tum_uuid), "%s", tum->uuid);
+      char tum_uuid[37]; usnprintf(tum_uuid, sizeof(tum_uuid), "%s", tum->uuid);
       mask_record_t *nm = &state->mask_records[state->mask_record_count++];
       memset(nm, 0, sizeof(*nm));
-      snprintf(nm->uuid, sizeof(nm->uuid), "%s", tum_uuid);
-      snprintf(nm->mask, sizeof(nm->mask), "%s", arg2);
+      usnprintf(nm->uuid, sizeof(nm->uuid), "%s", tum_uuid);
+      usnprintf(nm->mask, sizeof(nm->mask), "%s", arg2);
       nm->is_active = true; nm->timestamp = time(NULL);
       config_write_with_state_pass(state);
       hub_client_push_admin_delta(state);
@@ -2616,17 +2617,17 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           if (r->kind != 'd') continue;
           char ts_buf[48];
           if (r->uptime <= 0) {
-            snprintf(ts_buf, sizeof(ts_buf), "never");
+            usnprintf(ts_buf, sizeof(ts_buf), "never");
           } else {
             time_t ls = r->uptime;
             struct tm *tm = gmtime(&ls);
             if (tm) strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%d %H:%M UTC", tm);
-            else    snprintf(ts_buf, sizeof(ts_buf), "invalid");
+            else    usnprintf(ts_buf, sizeof(ts_buf), "invalid");
           }
           char nm[sizeof(r->name)];
-          snprintf(nm, sizeof(nm), "%s", r->name[0] ? r->name : "(unnamed)");
+          usnprintf(nm, sizeof(nm), "%s", r->name[0] ? r->name : "(unnamed)");
           field_unescape_inplace(nm); /* a bot's nick travels escaped (plan H3) */
-          int w = snprintf(offline + off, sizeof(offline) - off, "%s%s (%s)",
+          int w = usnprintf(offline + off, sizeof(offline) - off, "%s%s (%s)",
                            off ? ", " : "", nm, ts_buf);
           if (w < 0 || (size_t)w >= sizeof(offline) - off) { omitted++; continue; }
           off += (size_t)w;
@@ -2702,7 +2703,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           host[hl] = '\0';
           port = colon + 1;
         } else {
-          snprintf(host, sizeof(host), "%s", s);
+          usnprintf(host, sizeof(host), "%s", s);
         }
         const char *marker = (i == connected_idx) ? "*"
                              : (i == next_idx)    ? ">"
@@ -2710,7 +2711,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         char held[64];
         irc_server_block_desc(state, i, held, sizeof(held));
         char note[96] = "";
-        if (held[0]) snprintf(note, sizeof(note), "  [%s]", held);
+        if (held[0]) usnprintf(note, sizeof(note), "  [%s]", held);
         irc_printf(state, "PRIVMSG %s :| %s %-*s  port %-7s%s\r\n", nick,
                    marker, host_w, host, port, note);
         shown++;
@@ -2841,7 +2842,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       hub_entry_t *he = &state->hubs[state->hub_count];
       memset(he, 0, sizeof(*he));
-      snprintf(he->addr, sizeof(he->addr), "%s", arg1);
+      usnprintf(he->addr, sizeof(he->addr), "%s", arg1);
       memcpy(he->ed_pub, dec, 32);
       he->ed_pub_set = true;
       if (dec_len == HUB_KEY_RAW_LEN) {
@@ -2978,7 +2979,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       OPENSSL_cleanse(state->hub_key_raw, sizeof(state->hub_key_raw));
       memcpy(state->hub_key_raw, new_priv, HUB_KEY_RAW_LEN);
       secure_wipe(state->hub_key, sizeof(state->hub_key));
-      snprintf(state->hub_key, sizeof(state->hub_key), "%s", new_priv_b64);
+      usnprintf(state->hub_key, sizeof(state->hub_key), "%s", new_priv_b64);
       bot_self_pub_refresh(state);
       config_write_with_state_pass(state);
 
@@ -3015,7 +3016,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
     } else if (strcasecmp(command, "chkey") == 0 && arg1 && arg1[0] == '#') {
       /* chkey #chan <key>: kept as chanmode #chan +k <key> (modes.md §5.2) */
       char kargs[MAX_CHAN + MAX_KEY + 8];
-      if (!arg2 || snprintf(kargs, sizeof(kargs), "%s +k %s", arg1, arg2) >=
+      if (!arg2 || usnprintf(kargs, sizeof(kargs), "%s +k %s", arg1, arg2) >=
                        (int)sizeof(kargs))
         irc_printf(state, "PRIVMSG %s :Syntax: chkey <#channel> <key>\r\n", nick);
       else
@@ -3302,7 +3303,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
     if (strcasecmp(command, "op") == 0 || strcasecmp(command, "invite") == 0 ||
         strcasecmp(command, "unban") == 0 || strcasecmp(command, "key") == 0) {
       char kind[8];
-      snprintf(kind, sizeof(kind), "%s", command);
+      usnprintf(kind, sizeof(kind), "%s", command);
       for (char *k = kind; *k; k++) *k = (char)tolower((unsigned char)*k);
       user_chan_command(state, nick, user_host, auth_user, kind, arg1);
     } else if (strcasecmp(command, "chkey") == 0) {

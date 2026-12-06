@@ -14,6 +14,7 @@
 #include <openssl/x509v3.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 /* ---- Server refusals (bans / throttles) ----------------------------------
  *
@@ -149,15 +150,15 @@ static long long refusal_backoff(long long base, int strikes, long long cap) {
 
 static void refusal_fmt_secs(char *buf, size_t len, long long s) {
   if (s >= 86400)
-    snprintf(buf, len, "%lldd%lldh", s / 86400, (s % 86400) / 3600);
+    usnprintf(buf, len, "%lldd%lldh", s / 86400, (s % 86400) / 3600);
   else if (s >= 3600)
-    snprintf(buf, len, "%lldh%02lldm", s / 3600, (s % 3600) / 60);
+    usnprintf(buf, len, "%lldh%02lldm", s / 3600, (s % 3600) / 60);
   else if (s >= 60 && s % 60)
-    snprintf(buf, len, "%lldm%02llds", s / 60, s % 60);
+    usnprintf(buf, len, "%lldm%02llds", s / 60, s % 60);
   else if (s >= 60)
-    snprintf(buf, len, "%lldm", s / 60);
+    usnprintf(buf, len, "%lldm", s / 60);
   else
-    snprintf(buf, len, "%llds", s);
+    usnprintf(buf, len, "%llds", s);
 }
 
 void irc_note_refusal(bot_state_t *state, const char *text, bool ban_numeric) {
@@ -211,7 +212,7 @@ static void irc_apply_refusal(bot_state_t *state) {
     }
     b->kind = kind;
     b->until = (kind == SB_BANNED_PERM) ? 0 : now + (time_t)hold;
-    snprintf(b->reason, sizeof(b->reason), "%s", state->irc_refusal);
+    usnprintf(b->reason, sizeof(b->reason), "%s", state->irc_refusal);
 
     char hold_s[32] = "", stated_s[32] = "";
     refusal_fmt_secs(hold_s, sizeof(hold_s), hold);
@@ -260,18 +261,18 @@ void irc_server_block_desc(const bot_state_t *state, int idx, char *buf,
   if (idx < 0 || idx >= MAX_SERVERS) return;
   const server_block_t *b = &state->server_blocks[idx];
   if (b->kind == SB_BANNED_PERM) {
-    snprintf(buf, len, "banned, permanent");
+    usnprintf(buf, len, "banned, permanent");
     return;
   }
   if (b->kind == SB_WRONG_NET && b->until > time(NULL)) {
-    snprintf(buf, len, "wrong network: %.40s", b->reason);
+    usnprintf(buf, len, "wrong network: %.*s", uprec(b->reason, 40), b->reason);
     return;
   }
   time_t now = time(NULL);
   if (b->kind == SB_NONE || b->until <= now) return;
   char left[32];
   refusal_fmt_secs(left, sizeof(left), (long long)(b->until - now));
-  snprintf(buf, len, "%s %s", b->kind == SB_THROTTLED ? "throttled" : "banned",
+  usnprintf(buf, len, "%s %s", b->kind == SB_THROTTLED ? "throttled" : "banned",
            left);
 }
 
@@ -401,7 +402,7 @@ int irc_printf(bot_state_t *state, const char *format, ...) {
   char buffer[MAX_BUFFER];
   va_list args;
   va_start(args, format);
-  int len = vsnprintf(buffer, sizeof(buffer), format, args);
+  int len = vusnprintf(buffer, sizeof(buffer), format, args);
   va_end(args);
   if (len < 0) return -1;
   /* One command per call, always.  Commands are filtered where they arrive;
@@ -458,7 +459,7 @@ static int a2r_seal_reply(bot_state_t *state, const char *line, int len) {
         cut--;
     }
     unsigned char pt[A2R_PT_MAX], frame[A2R_PT_MAX + A2R_OVERHEAD];
-    int hl = snprintf((char *)pt, sizeof(pt), "%lu:%d:", state->a2r.seq,
+    int hl = usnprintf((char *)pt, sizeof(pt), "%lu:%d:", state->a2r.seq,
                       off + cut < tlen ? 1 : 0);
     int fl = -1;
     if (hl > 0 && (size_t)hl + cut <= sizeof(pt)) {
@@ -474,7 +475,7 @@ static int a2r_seal_reply(bot_state_t *state, const char *line, int len) {
       return -1;
     }
     char out[640];
-    int ol = snprintf(out, sizeof(out), "%s %s :~A2R %s\r\n", verb,
+    int ol = usnprintf(out, sizeof(out), "%s %s :~A2R %s\r\n", verb,
                       state->a2r.nick, b64);
     free(b64);
     if (ol <= 0 || ol >= (int)sizeof(out)) return -1;
@@ -741,7 +742,7 @@ void irc_connect(bot_state_t *state) {
   state->nick_refused[0] = '\0'; /* another server may take the target nick */
 
   char server_str[POOL_HOST_MAX + 16];
-  snprintf(server_str, sizeof(server_str), "%s",
+  usnprintf(server_str, sizeof(server_str), "%s",
            once ? state->jump_once : state->server_list[state->current_server_index]);
   state->jump_once[0] = '\0';
 
@@ -768,7 +769,7 @@ void irc_connect(bot_state_t *state) {
   // If port specified: only try that port. Otherwise try 6667, then 6697
   memset(g_dial.ports, 0, sizeof(g_dial.ports));
   if (port_from_config) {
-    snprintf(g_dial.port_cfg, sizeof(g_dial.port_cfg), "%s", port_from_config);
+    usnprintf(g_dial.port_cfg, sizeof(g_dial.port_cfg), "%s", port_from_config);
     g_dial.ports[0] = g_dial.port_cfg;
   } else {
     g_dial.ports[0] = "6667";
@@ -837,7 +838,7 @@ static void tls_check_result(bot_state_t *state, bool have_cas) {
 #endif
   long vr = SSL_get_verify_result(state->ssl);
   state->irc_tls_verified = cert && vr == X509_V_OK;
-  snprintf(state->irc_tls_why, sizeof(state->irc_tls_why), "%s",
+  usnprintf(state->irc_tls_why, sizeof(state->irc_tls_why), "%s",
            !cert ? "no certificate" : !have_cas ? "no CA certificates on this host"
                                                 : X509_verify_cert_error_string(vr));
   X509_free(cert);
@@ -930,7 +931,7 @@ static void dial_up(bot_state_t *state, bool tls) {
   state->last_pong_time = time(NULL);
   state->pong_pending = false;
   state->connection_time = time(NULL);
-  snprintf(state->current_nick, sizeof(state->current_nick), "%s",
+  usnprintf(state->current_nick, sizeof(state->current_nick), "%s",
            state->target_nick);
   irc_printf(state, "NICK %s\r\n", state->current_nick);
   irc_printf(state, "USER %s 0 * :%s\r\n", state->user, state->gecos);
@@ -1156,7 +1157,7 @@ void irc_attempt_nick_change(bot_state_t *state, const char *new_nick) {
  * Still over 9 after NICK_OVERLONG_TIMEOUT, it reconnects. */
 void irc_nick_overlong(bot_state_t *state, const char *nick) {
   if (!state->overlong_since) state->overlong_since = time(NULL);
-  snprintf(state->overlong_nick, sizeof(state->overlong_nick), "%s", nick);
+  usnprintf(state->overlong_nick, sizeof(state->overlong_nick), "%s", nick);
   state->current_nick[0] = '\0';
   log_message(L_INFO, state,
               "[INFO] Server put me under %s, over %d characters: renaming back to %s\n",
@@ -1185,20 +1186,20 @@ void irc_generate_new_nick(bot_state_t *state) {
   }
   base_nick[base_len] = '\0';
   if (base_len == 0)
-    snprintf(base_nick, sizeof(base_nick), "bot");
+    usnprintf(base_nick, sizeof(base_nick), "bot");
 
   if (attempt < num_special_chars) {
-    snprintf(new_nick, MAX_NICK, "%s%c", base_nick, nick_append_chars[attempt]);
+    usnprintf(new_nick, MAX_NICK, "%s%c", base_nick, nick_append_chars[attempt]);
   } else {
     int numeric_attempt = attempt - num_special_chars;
     if (numeric_attempt < 10) {
-      snprintf(new_nick, MAX_NICK, "%s%d", base_nick, numeric_attempt);
+      usnprintf(new_nick, MAX_NICK, "%s%d", base_nick, numeric_attempt);
     } else {
       state->nick_generation_attempt = 0;
       return;
     }
   }
-  snprintf(state->current_nick, sizeof(state->current_nick), "%s", new_nick);
+  usnprintf(state->current_nick, sizeof(state->current_nick), "%s", new_nick);
   state->nick_generation_attempt++;
   irc_attempt_nick_change(state, new_nick);
 }

@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 #include "cli_fmt.h"
 
 void ssl_init_openssl(void) {
@@ -69,7 +70,7 @@ static bool instance_dir_enter(char *exe, size_t exe_len) {
   }
   exe[n] = '\0';
   char dir[PATH_MAX];
-  snprintf(dir, sizeof(dir), "%s", exe);
+  usnprintf(dir, sizeof(dir), "%s", exe);
   char *slash = strrchr(dir, '/');
   if (!slash) {
     fprintf(stderr, "Cannot resolve my own directory from %s\n", exe);
@@ -236,12 +237,12 @@ static void passfile_build_context(char *buf, size_t len) {
     stat(pw->pw_dir, &home_st);
   uname(&uts);
 
-  snprintf(buf, len, "%ju:%ju:%u:%u:%.64s",
+  usnprintf(buf, len, "%ju:%ju:%u:%u:%.*s",
            (uintmax_t)home_st.st_ino,
            (uintmax_t)home_st.st_dev,
            (unsigned int)getuid(),
            (unsigned int)getgid(),
-           uts.machine);
+           uprec(uts.machine, 64), uts.machine);
 }
 
 static bool passfile_derive_key(const char *ctx, const unsigned char *salt,
@@ -283,7 +284,7 @@ static bool passfile_create(const char *path, const char *password) {
   /* Written beside it and renamed over it, so a rewrite (-p) never leaves
    * a half-written pass file. */
   char tmp[PATH_MAX];
-  if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
+  if (usnprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
     free(enc_buf);
     goto done;
   }
@@ -296,17 +297,28 @@ static bool passfile_create(const char *path, const char *password) {
         write(fd, tag,     GCM_TAG_LEN) == GCM_TAG_LEN);
 
   if (!ok) perror("write " PASS_FILE);
+  if (ok && fsync(fd) != 0) { perror("fsync " PASS_FILE); ok = false; }
   if (close(fd) != 0) ok = false;
   if (ok && rename(tmp, path) != 0) { perror("rename " PASS_FILE); ok = false; }
+  if (ok) (void)fsync_parent(path);
   if (!ok) remove(tmp);
   free(enc_buf);
 
 done:
-  memset(key, 0, sizeof(key));
-  memset(ctx, 0, sizeof(ctx));
+  OPENSSL_cleanse(key, sizeof(key));
+  OPENSSL_cleanse(ctx, sizeof(ctx));
   return ok;
 }
 
+/* Wipe a local copy of the config password and unlock it; returns rc so
+ * an exit path reads `return pass_exit(pw, 1);`. */
+static int pass_exit(char pw[MAX_PASS], int rc) {
+  OPENSSL_cleanse(pw, MAX_PASS);
+  munlock(pw, MAX_PASS);
+  return rc;
+}
+
+/* out_pass: the caller locks it (mlock) and wipes it (pass_exit). */
 static bool passfile_load(const char *path, char *out_pass, size_t out_len) {
   struct stat st;
   bool ok = false;
@@ -346,7 +358,6 @@ static bool passfile_load(const char *path, char *out_pass, size_t out_len) {
   char ctx[256];
   passfile_build_context(ctx, sizeof(ctx));
 
-  mlock(out_pass, out_len);
   unsigned char *plain = malloc((size_t)enc_len);
   if (!plain) goto done;
   mlock(plain, (size_t)enc_len);
@@ -363,14 +374,13 @@ static bool passfile_load(const char *path, char *out_pass, size_t out_len) {
             "written before 2.5.0).\n", path);
   }
 
-  memset(plain, 0, (size_t)enc_len);
+  OPENSSL_cleanse(plain, (size_t)enc_len);
   munlock(plain, (size_t)enc_len);
   free(plain);
 
 done:
-  memset(key, 0, sizeof(key));
-  memset(ctx, 0, sizeof(ctx));
-  munlock(out_pass, out_len);
+  OPENSSL_cleanse(key, sizeof(key));
+  OPENSSL_cleanse(ctx, sizeof(ctx));
   free(buf);
   return ok;
 }
@@ -443,20 +453,20 @@ static bool wizard_test_vhost(const char *vhost, char *why, size_t cap) {
     v6->sin6_family = AF_INET6;
     sl = sizeof(*v6);
   } else {
-    snprintf(why, cap, "not an IP address (a hostname is not accepted)");
+    usnprintf(why, cap, "not an IP address (a hostname is not accepted)");
     return false;
   }
   int fd = socket(ss.ss_family, SOCK_STREAM, 0);
   if (fd < 0) {
-    snprintf(why, cap, "%s", strerror(errno));
+    usnprintf(why, cap, "%s", strerror(errno));
     return false;
   }
   bool ok = bind(fd, (struct sockaddr *)&ss, sl) == 0;
   int e = errno;
   close(fd);
   if (ok) return true;
-  if (e == EADDRNOTAVAIL) snprintf(why, cap, "not an address of this host");
-  else snprintf(why, cap, "%s", strerror(e));
+  if (e == EADDRNOTAVAIL) usnprintf(why, cap, "not an address of this host");
+  else usnprintf(why, cap, "%s", strerror(e));
   return false;
 }
 
@@ -465,11 +475,11 @@ static const char *wizard_hub_key_label(const char *in, char *out, size_t cap) {
   if (crypto_pubkey_b64_decode(in, raw)) {
     char fp[KEY_FP_LEN + 1];
     crypto_key_fingerprint(raw, fp);
-    snprintf(out, cap, "key %s", fp);
+    usnprintf(out, cap, "key %s", fp);
     secure_wipe(raw, sizeof(raw));
   } else {
     char sh[64];
-    snprintf(out, cap, "key %s", cli_short(in, sh, sizeof(sh)));
+    usnprintf(out, cap, "key %s", cli_short(in, sh, sizeof(sh)));
   }
   return out;
 }
@@ -539,6 +549,7 @@ static void run_config_wizard(void) {
       unsigned char priv64[HUB_KEY_RAW_LEN], pub64[HUB_KEY_RAW_LEN];
       if (!crypto_generate_combined_keypair(priv64, pub64)) {
         cli_err("could not generate the bot's keypair");
+        OPENSSL_cleanse(config_pass, MAX_PASS);
         return;
       }
       /* UUID v4 */
@@ -546,11 +557,12 @@ static void run_config_wizard(void) {
       if (RAND_bytes(rnd, sizeof(rnd)) != 1) {
         cli_err("RAND_bytes failed");
         secure_wipe(priv64, HUB_KEY_RAW_LEN);
+        OPENSSL_cleanse(config_pass, MAX_PASS);
         return;
       }
       rnd[6] = (unsigned char)((rnd[6] & 0x0f) | 0x40);
       rnd[8] = (unsigned char)((rnd[8] & 0x3f) | 0x80);
-      snprintf(state.bot_uuid, sizeof(state.bot_uuid),
+      usnprintf(state.bot_uuid, sizeof(state.bot_uuid),
                "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
                "%02x%02x%02x%02x%02x%02x",
                rnd[0],rnd[1],rnd[2],rnd[3],rnd[4],rnd[5],rnd[6],rnd[7],
@@ -564,9 +576,10 @@ static void run_config_wizard(void) {
         if (priv_b64) { secure_wipe(priv_b64, strlen(priv_b64)); free(priv_b64); }
         if (pub_b64)  free(pub_b64);
         secure_wipe(priv64, HUB_KEY_RAW_LEN);
+        OPENSSL_cleanse(config_pass, MAX_PASS);
         return;
       }
-      snprintf(state.hub_key, sizeof(state.hub_key), "%s", priv_b64);
+      usnprintf(state.hub_key, sizeof(state.hub_key), "%s", priv_b64);
       memcpy(state.hub_key_raw, priv64, HUB_KEY_RAW_LEN);
       mlock(state.hub_key_raw, HUB_KEY_RAW_LEN);
       secure_wipe(priv64, HUB_KEY_RAW_LEN);
@@ -574,7 +587,7 @@ static void run_config_wizard(void) {
       free(priv_b64);
 
       crypto_key_fingerprint(pub64, id_fp);
-      snprintf(pub_b64_keep, sizeof(pub_b64_keep), "%s", pub_b64);
+      usnprintf(pub_b64_keep, sizeof(pub_b64_keep), "%s", pub_b64);
       cli_kv("uuid", "%s", state.bot_uuid);
       cli_kv("public key", "%s", pub_b64);
       cli_kv("fingerprint", "%s", id_fp);
@@ -586,7 +599,7 @@ static void run_config_wizard(void) {
     while (true) {
       cli_ask("nick", state.target_nick, MAX_NICK);
       if (is_rfc_nick(state.target_nick)) {
-        snprintf(state.current_nick, MAX_NICK, "%s", state.target_nick);
+        usnprintf(state.current_nick, MAX_NICK, "%s", state.target_nick);
         break;
       }
       if (!is_valid_bot_nick(state.target_nick))
@@ -643,7 +656,7 @@ static void run_config_wizard(void) {
         printf("\n");
         while (!addr_valid) {
           char label[24];
-          snprintf(label, sizeof(label), "hub %d", state.hub_count + 1);
+          usnprintf(label, sizeof(label), "hub %d", state.hub_count + 1);
           cli_ask(label, hub_addr, sizeof(hub_addr));
           char *colon = strrchr(hub_addr, ':');
           if (colon && colon != hub_addr && strlen(colon + 1) > 0) {
@@ -688,7 +701,7 @@ static void run_config_wizard(void) {
 
           hub_entry_t *he = &state.hubs[state.hub_count];
           memset(he, 0, sizeof(*he));
-          snprintf(he->addr, sizeof(he->addr), "%s", hub_addr);
+          usnprintf(he->addr, sizeof(he->addr), "%s", hub_addr);
           memcpy(he->ed_pub, hub_pub, 32);
           he->ed_pub_set = true;
           memcpy(he->pub64, hub_pub, HUB_KEY_RAW_LEN);
@@ -743,7 +756,7 @@ static void run_config_wizard(void) {
       while (admin_mask_count < WIZARD_MAX_MASKS) {
         char tmp_mask[MAX_MASK_LEN] = {0};
         char label[24];
-        snprintf(label, sizeof(label), "usermask %d", admin_mask_count + 1);
+        usnprintf(label, sizeof(label), "usermask %d", admin_mask_count + 1);
         cli_ask(label, tmp_mask, sizeof(tmp_mask));
         if (feof(stdin)) break;
         if (tmp_mask[0] == '\0') {
@@ -754,7 +767,7 @@ static void run_config_wizard(void) {
           cli_err("a usermask holds '!' and '@' (nick!user@host)");
           continue;
         }
-        snprintf(admin_masks[admin_mask_count], MAX_MASK_LEN, "%s", tmp_mask);
+        usnprintf(admin_masks[admin_mask_count], MAX_MASK_LEN, "%s", tmp_mask);
         admin_mask_count++;
       }
 
@@ -831,26 +844,33 @@ static void run_config_wizard(void) {
    * persist an admin record with an empty name and no key. */
   if (!hub_managed) {
     unsigned char rnd[16];
-    RAND_bytes(rnd, sizeof(rnd));
+    /* Fail-secure (hardening F1): no admin uuid from a failed RNG. */
+    if (RAND_bytes(rnd, sizeof(rnd)) != 1) {
+      cli_err("RAND_bytes failed: no admin uuid, setup stopped (nothing written)");
+      OPENSSL_cleanse(config_pass, MAX_PASS);
+      state_destroy(&state);
+      config_key_forget();
+      return;
+    }
     rnd[6]=(unsigned char)((rnd[6]&0x0f)|0x40); rnd[8]=(unsigned char)((rnd[8]&0x3f)|0x80);
     char new_uuid[37];
-    snprintf(new_uuid, sizeof(new_uuid),
+    usnprintf(new_uuid, sizeof(new_uuid),
              "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
              rnd[0],rnd[1],rnd[2],rnd[3],rnd[4],rnd[5],rnd[6],rnd[7],
              rnd[8],rnd[9],rnd[10],rnd[11],rnd[12],rnd[13],rnd[14],rnd[15]);
     time_t now = time(NULL);
     user_record_t *u = &state.user_records[state.user_record_count++];
     memset(u, 0, sizeof(*u));
-    snprintf(u->uuid,     sizeof(u->uuid),     "%s", new_uuid);
-    snprintf(u->name,       sizeof(u->name),       "%s", admin_name);
-    snprintf(u->pubkey_b64, sizeof(u->pubkey_b64), "%s", admin_pub);
+    usnprintf(u->uuid,     sizeof(u->uuid),     "%s", new_uuid);
+    usnprintf(u->name,       sizeof(u->name),       "%s", admin_name);
+    usnprintf(u->pubkey_b64, sizeof(u->pubkey_b64), "%s", admin_pub);
     u->has_pubkey = (admin_pub[0] != '\0');
     u->type = 'a'; u->is_active = true; u->timestamp = now;
     for (int mi = 0; mi < admin_mask_count && state.mask_record_count < MAX_USER_MASKS; mi++) {
       mask_record_t *m = &state.mask_records[state.mask_record_count++];
       memset(m, 0, sizeof(*m));
-      snprintf(m->uuid, sizeof(m->uuid), "%s", new_uuid);
-      snprintf(m->mask, sizeof(m->mask), "%.255s", admin_masks[mi]);
+      usnprintf(m->uuid, sizeof(m->uuid), "%s", new_uuid);
+      usnprintf(m->mask, sizeof(m->mask), "%.*s", uprec(admin_masks[mi], 255), admin_masks[mi]);
       m->is_active = true; m->timestamp = now;
     }
   }
@@ -908,7 +928,9 @@ static int run_selftest(void) {
   }
   char pw[MAX_PASS];
   memset(pw, 0, sizeof(pw));
+  mlock(pw, sizeof(pw));
   if (!passfile_load(PASS_FILE, pw, sizeof(pw))) {
+    pass_exit(pw, 0);
     /* 2.5.1 reads only the 600k key; a pass file 2.5.0 never got to rewrite
      * (no ordinary start, or its deferred rewrite failed) is refused here so
      * the upgrade reports it instead of leaving a bot that cannot start. */
@@ -918,14 +940,14 @@ static int run_selftest(void) {
   }
   bot_state_t *st = calloc(1, sizeof(*st));
   if (!st) {
-    OPENSSL_cleanse(pw, sizeof(pw));
+    pass_exit(pw, 0);
     printf("selftest: FAIL out of memory\n");
     return 1;
   }
   state_init(st);
   g_config_readonly = true;
   bool ok = config_load(st, pw, CONFIG_FILE);
-  OPENSSL_cleanse(pw, sizeof(pw));
+  pass_exit(pw, 0);
   state_destroy(st);
   OPENSSL_cleanse(st, sizeof(*st));
   free(st);
@@ -984,6 +1006,10 @@ static int run_identity(char *password) {
 
 int main(int argc, char *argv[]) {
   harden_process();
+  /* No stdio buffer on stdin: a buffered stream keeps the typed or piped
+   * config password in its buffer after fgets() returns, out of reach of
+   * every wipe.  Unbuffered, the only copy is the caller's (wiped). */
+  setvbuf(stdin, NULL, _IONBF, 0);
 #ifdef HAVE_CURL
   curl_global_init(CURL_GLOBAL_DEFAULT);
 #endif
@@ -1034,6 +1060,8 @@ int main(int argc, char *argv[]) {
       cli_ask_secret("password", pass1, sizeof(pass1));
       if (!pass1[0]) {
         cli_err("the password cannot be empty");
+        OPENSSL_cleanse(pass1, sizeof(pass1));
+        OPENSSL_cleanse(pass2, sizeof(pass2));
         return 1;
       }
       cli_ask_secret("confirm", pass2, sizeof(pass2));
@@ -1041,8 +1069,8 @@ int main(int argc, char *argv[]) {
     } while (strcmp(pass1, pass2) != 0);
 
     bool ok = passfile_create(PASS_FILE, pass1);
-    memset(pass1, 0, sizeof(pass1));
-    memset(pass2, 0, sizeof(pass2));
+    OPENSSL_cleanse(pass1, sizeof(pass1));
+    OPENSSL_cleanse(pass2, sizeof(pass2));
     if (ok) {
       cli_ok("wrote %s (0600, bound to this machine)", PASS_FILE);
       cli_kv("next", "./ircbot");
@@ -1059,22 +1087,25 @@ int main(int argc, char *argv[]) {
   }
 
   /* Password resolution: .ircbot.pass → stdin prompt */
+  /* The only copy before the handoff to state (bot_set_startup_pass):
+   * locked in RAM, and every exit until then wipes it (pass_exit). */
   char startup_password[MAX_PASS];
   memset(startup_password, 0, sizeof(startup_password));
+  mlock(startup_password, sizeof(startup_password));
 
   if (!passfile_load(PASS_FILE, startup_password, sizeof(startup_password))) {
     get_password("Config Password", startup_password, sizeof(startup_password));
     if (!startup_password[0]) {
       fprintf(stderr, "No password provided.\n");
-      return 1;
+      return pass_exit(startup_password, 1);
     }
   }
 
-  if (do_identity) return run_identity(startup_password);
+  if (do_identity) return pass_exit(startup_password, run_identity(startup_password));
 
   if (updater_install_in_progress()) {
     fprintf(stderr, "An upgrade is installing here; not starting\n");
-    return 0;
+    return pass_exit(startup_password, 0);
   }
   updater_stage_boot_clean();
   printf("%s %s\n", BOT_NAME, BOT_VERSION);
@@ -1085,8 +1116,7 @@ int main(int argc, char *argv[]) {
 
   int pid_fd = open(PID_FILE, O_CREAT | O_RDWR, 0600);
   if (pid_fd == -1) {
-    memset(startup_password, 0, sizeof(startup_password));
-    return 1;
+    return pass_exit(startup_password, 1);
   }
   if (flock(pid_fd, LOCK_EX | LOCK_NB) == -1) {
     /* Read existing PID to report the conflict clearly */
@@ -1098,40 +1128,37 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "Already running — %s locked\n", PID_FILE);
     }
     close(pid_fd);
-    memset(startup_password, 0, sizeof(startup_password));
-    return 1;
+    return pass_exit(startup_password, 1);
   }
   /* Truncate then write so no stale bytes remain if new PID is shorter */
   if (ftruncate(pid_fd, 0) < 0) {
     close(pid_fd);
-    memset(startup_password, 0, sizeof(startup_password));
-    return 1;
+    return pass_exit(startup_password, 1);
   }
   char pid_str[16];
-  snprintf(pid_str, sizeof(pid_str), "%d\n", getpid());
+  usnprintf(pid_str, sizeof(pid_str), "%d\n", getpid());
   if (write(pid_fd, pid_str, strlen(pid_str)) < 0) {
     close(pid_fd);
-    memset(startup_password, 0, sizeof(startup_password));
-    return 1;
+    return pass_exit(startup_password, 1);
   }
 
   bot_state_t state;
   state_init(&state);
   state.pid_fd = pid_fd;
-  snprintf(state.executable_path, sizeof(state.executable_path), "%s", self_exe);
+  usnprintf(state.executable_path, sizeof(state.executable_path), "%s", self_exe);
   setup_signals();
 
   if (!config_load(&state, startup_password, CONFIG_FILE)) {
     close(pid_fd);
     remove(PID_FILE);
-    memset(startup_password, 0, sizeof(startup_password));
-    return 1;
+    return pass_exit(startup_password, 1);
   }
   /* Lock the raw key material into RAM so it cannot be swapped to disk. */
   mlock(state.hub_key_raw, sizeof(state.hub_key_raw));
-  /* XOR-protect the password in memory after successful load */
+  /* The kept copy (mlock'd, wiped at shutdown) is what config writes use;
+   * this one goes now. */
   bot_set_startup_pass(&state, startup_password);
-  memset(startup_password, 0, sizeof(startup_password));
+  pass_exit(startup_password, 0);
   state.server_list[state.server_count] = NULL;
 
   // --- MAIN LOOP ---

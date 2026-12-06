@@ -13,6 +13,7 @@
 #include <strings.h>
 #include <time.h>
 #include "bot.h"
+#include "utf8_cut.h"
 
 /* One object for the letters, so pointer differences into it are defined
  * (two expansions of the literal need not be the same array). */
@@ -125,11 +126,11 @@ bool access_uflag_put(bot_state_t *state, const char *uuid, const char *flags, t
     }
     r = &state->uflag_records[state->uflag_record_count++];
     memset(r, 0, sizeof(*r));
-    snprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
+    usnprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
   } else if (!access_flags_accepts(ts, canon, r->timestamp, r->flags)) {
     return false;
   }
-  snprintf(r->flags, sizeof(r->flags), "%s", canon);
+  usnprintf(r->flags, sizeof(r->flags), "%s", canon);
   r->timestamp = ts;
   return true;
 }
@@ -146,8 +147,8 @@ bool access_uchan_put(bot_state_t *state, const char *uuid, const char *chan, bo
     }
     r = &state->uchan_records[state->uchan_record_count++];
     memset(r, 0, sizeof(*r));
-    snprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
-    snprintf(r->chan, sizeof(r->chan), "%s", chan);
+    usnprintf(r->uuid, sizeof(r->uuid), "%s", uuid);
+    usnprintf(r->chan, sizeof(r->chan), "%s", chan);
   } else if (!lww_accepts(ts, active, r->timestamp, r->is_active)) {
     return false;
   }
@@ -191,11 +192,11 @@ int access_user_chan_count(const bot_state_t *state, const char *uuid, bool *glo
 }
 
 int access_format_uflag(const uflag_record_t *r, char *buf, size_t cap) {
-  return snprintf(buf, cap, "uf|%s|%s|%lld\n", r->uuid, r->flags, (long long)r->timestamp);
+  return usnprintf(buf, cap, "uf|%s|%s|%lld\n", r->uuid, r->flags, (long long)r->timestamp);
 }
 
 int access_format_uchan(const uchan_record_t *r, char *buf, size_t cap) {
-  return snprintf(buf, cap, "uc|%s|%s|%s|%lld\n", r->uuid, field_esc_tmp(r->chan),
+  return usnprintf(buf, cap, "uc|%s|%s|%s|%lld\n", r->uuid, field_esc_tmp(r->chan),
                   r->is_active ? "add" : "del", (long long)r->timestamp);
 }
 
@@ -328,14 +329,14 @@ void access_user_chans(const bot_state_t *state, const char *uuid, char *out, si
   bool global = false;
   access_user_chan_count(state, uuid, &global);
   if (global) {
-    snprintf(out, cap, "*");
+    usnprintf(out, cap, "*");
     return;
   }
   size_t o = 0;
   for (int i = 0; i < state->uchan_record_count; i++) {
     const uchan_record_t *r = &state->uchan_records[i];
     if (!r->is_active || strcmp(r->uuid, uuid) != 0) continue;
-    int w = snprintf(out + o, cap - o, "%s%s", o ? "," : "", r->chan);
+    int w = usnprintf(out + o, cap - o, "%s%s", o ? "," : "", r->chan);
     if (w < 0 || (size_t)w >= cap - o) {
       out[o] = '\0';
       return;
@@ -373,7 +374,7 @@ int access_chan_change(bot_state_t *state, const char *uuid, bool add, const cha
       bool r_star = strcmp(r->chan, "*") == 0;
       if (star ? !r_star : r_star) {
         char c[MAX_CHAN];
-        snprintf(c, sizeof(c), "%s", r->chan);
+        usnprintf(c, sizeof(c), "%s", r->chan);
         UC_PUT(c, false);
       }
     }
@@ -383,7 +384,7 @@ int access_chan_change(bot_state_t *state, const char *uuid, bool add, const cha
       uchan_record_t *r = &state->uchan_records[i];
       if (!r->is_active || strcmp(r->uuid, uuid) != 0) continue;
       char c[MAX_CHAN];
-      snprintf(c, sizeof(c), "%s", r->chan);
+      usnprintf(c, sizeof(c), "%s", r->chan);
       UC_PUT(c, false);
     }
     if (!access_uchan_find(state, uuid, "*")) UC_PUT("*", false);

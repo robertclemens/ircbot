@@ -7,6 +7,7 @@
 #include <strings.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 /* Bot-to-bot commands, sealed with the peers' public keys (~B2,
  * irchub/docs/passwordless.md §5):
@@ -46,7 +47,7 @@ bool envelope_parse(char *pt, time_t *ts, uint64_t *nonce, char **cmd) {
 
 static size_t b2_aad(unsigned char *aad, size_t cap, const char *sender_uuid,
                      const char *recipient_uuid) {
-  int n = snprintf((char *)aad, cap, "%s%c%s%c%s", B2_LABEL, 0, sender_uuid, 0,
+  int n = usnprintf((char *)aad, cap, "%s%c%s%c%s", B2_LABEL, 0, sender_uuid, 0,
                    recipient_uuid);
   return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
 }
@@ -149,7 +150,7 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
       } else if (bot_command && bot_arg1 &&
                  strcasecmp(bot_command, "SETNICK") == 0) {
         if (is_rfc_nick(bot_arg1)) {
-          snprintf(state->target_nick, MAX_NICK, "%s", bot_arg1);
+          usnprintf(state->target_nick, MAX_NICK, "%s", bot_arg1);
           state->current_nick_ts = time(NULL);
           hub_client_push_delta(state, "n", bot_arg1, state->current_nick_ts);
           config_write_with_state_pass(state);
@@ -313,13 +314,13 @@ static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
   }
 
   char command_part[256];
-  int vn = vsnprintf(command_part, sizeof(command_part), format, args);
+  int vn = vusnprintf(command_part, sizeof(command_part), format, args);
   if (vn < 0 || vn >= (int)sizeof(command_part)) return;
 
   unsigned char rnd[8];
   if (RAND_bytes(rnd, sizeof(rnd)) != 1) return;
   char pt[512];
-  int pl = snprintf(pt, sizeof(pt),
+  int pl = usnprintf(pt, sizeof(pt),
                     "%lld:%02x%02x%02x%02x%02x%02x%02x%02x:%s",
                     (long long)time(NULL), rnd[0], rnd[1], rnd[2], rnd[3],
                     rnd[4], rnd[5], rnd[6], rnd[7], command_part);
@@ -344,7 +345,7 @@ static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
   char *b64 = base64_encode(frame, fl);
   if (!b64) return;
   char line[1024];
-  int ll = snprintf(line, sizeof(line), "~B2 %s", b64);
+  int ll = usnprintf(line, sizeof(line), "~B2 %s", b64);
   free(b64);
   if (ll <= 0 || ll >= (int)sizeof(line)) return;
 

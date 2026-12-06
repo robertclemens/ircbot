@@ -21,6 +21,7 @@
 #include <time.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 long long flood_now_ms(void) {
   struct timespec ts;
@@ -139,7 +140,7 @@ static void join_contrib(flood_src_t *slot, const char *nuh) {
       free_j = j;
   }
   if (free_j) {
-    snprintf(free_j->nu, sizeof(free_j->nu), "%s", nu);
+    usnprintf(free_j->nu, sizeof(free_j->nu), "%s", nu);
     free_j->count = 1;
   }
 }
@@ -188,7 +189,7 @@ bool chanflood_count_at(bot_state_t *state, chan_t *c, const char *nuh,
   if (!slot) {
     slot = freeslot ? freeslot : oldest; /* full: the longest idle goes */
     memset(slot, 0, sizeof(*slot));
-    snprintf(slot->host, sizeof(slot->host), "%s", host);
+    usnprintf(slot->host, sizeof(slot->host), "%s", host);
   }
   slot->last_ms = now_ms;
   if (victim_auth)
@@ -235,12 +236,12 @@ static void trip(bot_state_t *state, chan_t *c, const char *nuh,
     ban_step = off >= 2;
   int job = ban_step ? JOB_BAN : (op_flood ? JOB_OP : JOB_KICK);
   char join_act[48];
-  snprintf(join_act, sizeof(join_act), "kick+ban unless trusted within %d s",
+  usnprintf(join_act, sizeof(join_act), "kick+ban unless trusted within %d s",
            JOIN_FLOOD_GRACE_MS / 1000);
   const char *act = kind == FL_JOIN ? join_act
                     : ban_step ? "kick+ban" : (op_flood ? "deop" : "kick");
   char reason[BAN_REASON_MAX + 1];
-  snprintf(reason, sizeof(reason), "%s flood", KIND_NAME[kind]);
+  usnprintf(reason, sizeof(reason), "%s flood", KIND_NAME[kind]);
 
   int rank = chanenf_deal_rank(state, c, job);
   log_message(L_INFO, state,
@@ -258,7 +259,7 @@ static void trip(bot_state_t *state, chan_t *c, const char *nuh,
   /* One chan event per trip: from the bot that holds the job. */
   if (queued && rank == 0) {
     char detail[160];
-    snprintf(detail, sizeof(detail), "%s flood %d:%d, offence %u: %s",
+    usnprintf(detail, sizeof(detail), "%s flood %d:%d, offence %u: %s",
              KIND_NAME[kind], n, s, off, act);
     hub_client_chan_event(state, c->name, "floodtrip", nick, detail);
   }
@@ -282,7 +283,7 @@ void chanflood_on_text(bot_state_t *state, const char *chan, const char *nick,
   if (!chan || !nick || !user || !host || !msg)
     return;
   char nuh[MAX_MASK_LEN];
-  if (snprintf(nuh, sizeof(nuh), "%s!%s@%s", nick, user, host) >=
+  if (usnprintf(nuh, sizeof(nuh), "%s!%s@%s", nick, user, host) >=
       (int)sizeof(nuh))
     return;
   bool ctcp = msg[0] == '\001' && strncasecmp(msg + 1, "ACTION", 6) != 0;

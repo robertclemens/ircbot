@@ -1,4 +1,5 @@
 #include "bot.h"
+#include "utf8_cut.h"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -24,7 +25,7 @@ chan_t *channel_add(bot_state_t *state, const char *name) {
   if (!new_chan)
     handle_fatal_error("calloc failed");
 
-  snprintf(new_chan->name, MAX_CHAN, "%s", name);
+  usnprintf(new_chan->name, MAX_CHAN, "%s", name);
   new_chan->status = C_OUT;
   new_chan->last_join_attempt = 0;
   new_chan->key[0] = '\0';
@@ -166,7 +167,7 @@ bool join_gate_hub_mask(bot_state_t *state, const char *ts_mask) {
   bool none = strcmp(mask, "-") == 0;
   if (!none && (!strchr(mask, '!') || !strchr(mask, '@'))) return false;
   state->hub_mask_known = true;
-  snprintf(state->hub_mask, sizeof(state->hub_mask), "%s", none ? "" : mask);
+  usnprintf(state->hub_mask, sizeof(state->hub_mask), "%s", none ? "" : mask);
   join_gate_match(state, time(NULL), false);
   return true;
 }
@@ -220,7 +221,7 @@ static const char *chan_state_token(bot_state_t *state, const chan_t *c, char *o
         break;
       }
     }
-    snprintf(out, cap, "%s%s", mark, field_esc_tmp(c->name));
+    usnprintf(out, cap, "%s%s", mark, field_esc_tmp(c->name));
     return out;
   }
   const char *why = !(state->status & S_AUTHED) ? "noirc"
@@ -228,7 +229,7 @@ static const char *chan_state_token(bot_state_t *state, const chan_t *c, char *o
                     : !join_gate_ready(state)    ? "gate"
                     : c->out_why[0]              ? c->out_why
                                                  : "joining";
-  snprintf(out, cap, "-%s:%s", field_esc_tmp(c->name), why);
+  usnprintf(out, cap, "-%s:%s", field_esc_tmp(c->name), why);
   return out;
 }
 
@@ -264,10 +265,10 @@ void chan_state_tick(bot_state_t *state) {
     memcpy(buf + len, tok, tl + 1);
     len += tl;
   }
-  if (left) snprintf(buf + len, sizeof(buf) - len, "%s~%d", len ? "," : "", left);
+  if (left) usnprintf(buf + len, sizeof(buf) - len, "%s~%d", len ? "," : "", left);
   if (state->chan_state_sent_at && strcmp(buf, state->chan_state_sent) == 0) return;
   if (hub_client_send_chan_state(state, buf)) {
-    snprintf(state->chan_state_sent, BOT_CHAN_STATE_MAX, "%s", buf);
+    usnprintf(state->chan_state_sent, BOT_CHAN_STATE_MAX, "%s", buf);
     state->chan_state_sent_at = now;
   }
 }
@@ -448,7 +449,7 @@ bool chan_access_request(bot_state_t *state, chan_t *chan,
   bool sent = hub_client_new_rid(rid, sizeof(rid)) &&
               hub_client_send_chan_request(state, chan_req_kind_token(kind), chan->name, rid);
   if (sent) {
-    snprintf(chan->own_rid[kind], sizeof(chan->own_rid[kind]), "%s", rid);
+    usnprintf(chan->own_rid[kind], sizeof(chan->own_rid[kind]), "%s", rid);
     chan->own_sent[kind] = now;
   } else {
     sent = chan_access_fallback(state, kind, chan->name, "no hub", false);
@@ -511,7 +512,7 @@ bool chan_own_result(bot_state_t *state, const char *rid, const char *status,
     for (int s = 0; s < OWN_REQ_SLOTS; s++) {
       if (!c->own_sent[s] || strcmp(c->own_rid[s], rid) != 0) continue;
       char d[200];
-      snprintf(d, sizeof(d), "%s", detail ? detail : "");
+      usnprintf(d, sizeof(d), "%s", detail ? detail : "");
       for (char *p = d; *p; p++)
         if ((unsigned char)*p < 0x20 || *p == 0x7f) *p = ' ';
       if (strcmp(status, "ok") == 0 || strcmp(status, "denied") == 0) {
@@ -522,7 +523,7 @@ bool chan_own_result(bot_state_t *state, const char *rid, const char *status,
         c->own_rid[s][0] = '\0';
       } else {
         char why[240];
-        snprintf(why, sizeof(why), "hub: %.200s", d[0] ? d : status);
+        usnprintf(why, sizeof(why), "hub: %.*s", uprec(d[0] ? d : status, 200), d[0] ? d : status);
         chan_own_failback(state, c, s, why);
       }
       return true;
@@ -555,7 +556,7 @@ bool chan_own_op_request(bot_state_t *state, chan_t *c) {
   char rid[USER_CHAN_RID_MAX + 1];
   if (!hub_client_new_rid(rid, sizeof(rid))) return false;
   if (!hub_client_send_chan_request(state, "op", c->name, rid)) return false;
-  snprintf(c->own_rid[OWN_REQ_OP], sizeof(c->own_rid[OWN_REQ_OP]), "%s", rid);
+  usnprintf(c->own_rid[OWN_REQ_OP], sizeof(c->own_rid[OWN_REQ_OP]), "%s", rid);
   c->own_sent[OWN_REQ_OP] = time(NULL);
   return true;
 }
@@ -578,11 +579,11 @@ void invite_check_start(bot_state_t *state, const char *id, const char *chan, co
   }
   memset(slot, 0, sizeof(*slot));
   slot->active = true;
-  snprintf(slot->id, sizeof(slot->id), "%s", id ? id : "");
-  snprintf(slot->chan, sizeof(slot->chan), "%s", chan);
-  snprintf(slot->nick, sizeof(slot->nick), "%s", nick);
-  snprintf(slot->mask, sizeof(slot->mask), "%s", mask);
-  snprintf(slot->user, sizeof(slot->user), "%s", user ? user : "");
+  usnprintf(slot->id, sizeof(slot->id), "%s", id ? id : "");
+  usnprintf(slot->chan, sizeof(slot->chan), "%s", chan);
+  usnprintf(slot->nick, sizeof(slot->nick), "%s", nick);
+  usnprintf(slot->mask, sizeof(slot->mask), "%s", mask);
+  usnprintf(slot->user, sizeof(slot->user), "%s", user ? user : "");
   slot->sent = time(NULL);
   irc_printf(state, "WHO %s\r\n", nick);
 }
@@ -602,7 +603,7 @@ static void invite_check_close(bot_state_t *state, invite_check_t *k, bool ok, c
 /* A 352: the live mask of a nick we may be about to invite. */
 void invite_check_who(bot_state_t *state, const char *nick, const char *ident, const char *host) {
   char live[MAX_MASK_LEN];
-  if (snprintf(live, sizeof(live), "%s!%s@%s", nick, ident, host) >= (int)sizeof(live)) return;
+  if (usnprintf(live, sizeof(live), "%s!%s@%s", nick, ident, host) >= (int)sizeof(live)) return;
   for (int i = 0; i < INVITE_CHECKS; i++) {
     invite_check_t *k = &state->invite_checks[i];
     if (!k->active || irc_casecmp(k->nick, nick) != 0) continue;
@@ -672,8 +673,8 @@ static bool unban_job_start(bot_state_t *state, const char *channel,
     unban_job_t *j = &state->unban_jobs[i];
     if (j->active)
       continue;
-    snprintf(j->channel, sizeof(j->channel), "%s", channel);
-    snprintf(j->hostmask, sizeof(j->hostmask), "%s", hostmask);
+    usnprintf(j->channel, sizeof(j->channel), "%s", channel);
+    usnprintf(j->hostmask, sizeof(j->hostmask), "%s", hostmask);
     j->started = time(NULL);
     j->removed = 0;
     j->active = true;
@@ -829,7 +830,7 @@ void chan_access_accept_key(bot_state_t *state, const char *channel,
 
 /* ---- K|: learned channel state ------------------------------------------ */
 void chan_key_refresh(chan_t *c) {
-  snprintf(c->key, sizeof(c->key), "%s", c->l_ts > c->timestamp ? c->lkey : c->ckey);
+  usnprintf(c->key, sizeof(c->key), "%s", c->l_ts > c->timestamp ? c->lkey : c->ckey);
 }
 
 static bool learned_key_ok(const char *k) {
@@ -845,7 +846,7 @@ bool chan_learn(chan_t *c, const char *key, int modes) {
   if (c->l_ts > 0 && strcmp(c->key, key) == 0 && (int)c->modes == modes) return false;
   /* past the c| stamp as well: what was just seen is the key in use */
   c->l_ts = lww_next_ts(c->l_ts > c->timestamp ? c->l_ts : c->timestamp);
-  snprintf(c->lkey, sizeof(c->lkey), "%s", key);
+  usnprintf(c->lkey, sizeof(c->lkey), "%s", key);
   c->modes = (chan_mode_t)modes;
   chan_key_refresh(c);
   return true;
@@ -861,7 +862,7 @@ void chan_learned_forget(chan_t *c) {
 bool chan_learned_ingest(bot_state_t *state, const char *body) {
   char buf[MAX_CHAN + MAX_KEY + 48];
   if (!body || strlen(body) >= sizeof(buf)) return false;
-  snprintf(buf, sizeof(buf), "%s", body);
+  usnprintf(buf, sizeof(buf), "%s", body);
   bool ok = false;
   char *f[4], *p = buf, *end = NULL;
   for (int n = 0; n < 4; n++) {
@@ -885,14 +886,14 @@ bool chan_learned_ingest(bot_state_t *state, const char *body) {
   if (!c || !c->is_managed || (time_t)ts < c->l_ts) goto out;
   if ((time_t)ts == c->l_ts) {
     char in[MAX_KEY + 16], cur[MAX_KEY + 16];
-    snprintf(in, sizeof(in), "%s|%ld", f[1], modes);
-    snprintf(cur, sizeof(cur), "%s|%d", c->lkey, (int)c->modes);
+    usnprintf(in, sizeof(in), "%s|%ld", f[1], modes);
+    usnprintf(cur, sizeof(cur), "%s|%d", c->lkey, (int)c->modes);
     bool newer = strcmp(in, cur) > 0;
     secure_wipe(in, sizeof(in));
     secure_wipe(cur, sizeof(cur));
     if (!newer) goto out;
   }
-  snprintf(c->lkey, sizeof(c->lkey), "%s", f[1]);
+  usnprintf(c->lkey, sizeof(c->lkey), "%s", f[1]);
   c->modes = (chan_mode_t)modes;
   c->l_ts = (time_t)ts;
   chan_key_refresh(c);
@@ -903,7 +904,7 @@ out:
 }
 
 int chan_format_l(const chan_t *c, char *buf, size_t cap) {
-  int w = snprintf(buf, cap, "K|%s|%s|%d|%ld\n", field_esc_tmp(c->name), c->lkey, (int)c->modes,
+  int w = usnprintf(buf, cap, "K|%s|%s|%d|%ld\n", field_esc_tmp(c->name), c->lkey, (int)c->modes,
                    (long)c->l_ts);
   return (w < 0 || (size_t)w >= cap) ? -1 : w;
 }

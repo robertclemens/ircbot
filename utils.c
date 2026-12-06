@@ -20,6 +20,7 @@
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include "elf_needs.h"
+#include "utf8_cut.h"
 #include <sys/wait.h>
 #include <signal.h>
 #include <time.h>
@@ -38,23 +39,14 @@ void bot_set_startup_pass(bot_state_t *s, const char *pass) {
   mlock(s->startup_password, MAX_PASS);
 }
 
-void bot_get_startup_pass(const bot_state_t *s, char out[MAX_PASS]) {
-  memcpy(out, s->startup_password, MAX_PASS);
-  out[MAX_PASS - 1] = '\0';
-}
-
+/* Config writes read the kept copy in place (bot_set_startup_pass leaves it
+ * NUL-terminated): no second plaintext copy on the stack per write. */
 void config_write_with_state_pass(bot_state_t *s) {
-  char pass[MAX_PASS];
-  bot_get_startup_pass(s, pass);
-  config_write(s, pass);
-  OPENSSL_cleanse(pass, MAX_PASS);
+  config_write(s, s->startup_password);
 }
 
 void config_write_local_with_state_pass(bot_state_t *s) {
-  char pass[MAX_PASS];
-  bot_get_startup_pass(s, pass);
-  config_write_local(s, pass);
-  OPENSSL_cleanse(pass, MAX_PASS);
+  config_write_local(s, s->startup_password);
 }
 
 _Noreturn void handle_fatal_error(const char *message) {
@@ -77,7 +69,7 @@ void updater_host_arch(char *out, size_t out_size) {
     memcpy(out, u.machine, n);
     out[n] = '\0';
   } else {
-    snprintf(out, out_size, "unknown");
+    usnprintf(out, out_size, "unknown");
   }
 }
 
@@ -95,10 +87,10 @@ void updater_host_libc(char *out, size_t out_size) {
                                         "/lib/ld-linux.so.2"};
   for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); i++)
     if (access(loaders[i], F_OK) == 0) {
-      snprintf(out, out_size, "gnu");
+      usnprintf(out, out_size, "gnu");
       return;
     }
-  snprintf(out, out_size, "musl");
+  usnprintf(out, out_size, "musl");
 #else
   struct utsname u;
   size_t w = 0;
@@ -106,7 +98,7 @@ void updater_host_libc(char *out, size_t out_size) {
     for (const char *c = u.sysname; *c && w + 1 < out_size; c++)
       if (isalnum((unsigned char)*c)) out[w++] = (char)tolower((unsigned char)*c);
   out[w] = '\0';
-  if (!w) snprintf(out, out_size, "unknown");
+  if (!w) usnprintf(out, out_size, "unknown");
 #endif
 }
 
@@ -206,7 +198,7 @@ bool upgrade_marker_write(const char *upgrade_id, const char *target_ver,
    * Line 2: "ops #a #b" — the channels this bot is opped in now; the new
    * build reports done only once it is re-opped in each.  Older builds read
    * line 1 only. */
-  int n = snprintf(line, sizeof(line), "%s|%s|%s\nops%s%s\n", upgrade_id,
+  int n = usnprintf(line, sizeof(line), "%s|%s|%s\nops%s%s\n", upgrade_id,
                    target_ver, variant, ops[0] ? " " : "", ops);
   bool ok = (n > 0 && n < (int)sizeof(line) && write(fd, line, (size_t)n) == n);
   if (close(fd) != 0) ok = false;
@@ -252,13 +244,13 @@ bool updater_take_pending_upgrade(char *id_out, size_t id_size, char *ver_out,
   if (!got) return false;
 
   char id[64] = "", ver[64] = "", variant[16] = "";
-  if (sscanf(line, "%63[^|\r\n]|%63[^|\r\n]|%15[^|\r\n]", id, ver,
+  if (usscanf(line, "%63[^|\r\n]|%63[^|\r\n]|%15[^|\r\n]", id, ver,
              variant) < 2)
     return false;
   if (!id[0] || !ver[0]) return false;
-  snprintf(id_out, id_size, "%s", id);
-  snprintf(ver_out, ver_size, "%s", ver);
-  snprintf(variant_out, variant_size, "%s", variant);
+  usnprintf(id_out, id_size, "%s", id);
+  usnprintf(ver_out, ver_size, "%s", ver);
+  usnprintf(variant_out, variant_size, "%s", variant);
   return true;
 }
 
@@ -547,7 +539,7 @@ static bool failback_write(const char *path, const char *exe, const char *id, bo
                            const char *cfg, const char *pidf, const char *script,
                            const char *note, const char *self) {
   char dir[PATH_MAX];
-  snprintf(dir, sizeof(dir), "%s", exe);
+  usnprintf(dir, sizeof(dir), "%s", exe);
   char *slash = strrchr(dir, '/');
   if (!slash) return false;
   *slash = '\0';
@@ -616,7 +608,7 @@ void updater_failback_confirm(void) {
   *phase++ = '\0';
   if (strncmp(phase, "started|", 8) != 0) return;
   char tmp[64];
-  snprintf(tmp, sizeof(tmp), "%s.tmp", FAILBACK_CONFIRM);
+  usnprintf(tmp, sizeof(tmp), "%s.tmp", FAILBACK_CONFIRM);
   f = fopen(tmp, "w");
   if (!f) return;
   fprintf(f, "%s\n", line);
@@ -642,7 +634,7 @@ bool updater_failback_note(char *out, size_t out_size) {
     return false;
   char *note = strrchr(phase, '|');
   if (!note || !note[1]) return false;
-  snprintf(out, out_size, "%s", note + 1);
+  usnprintf(out, out_size, "%s", note + 1);
   remove(FAILBACK_STATE);
   return true;
 }
@@ -663,7 +655,7 @@ void updater_standalone_tick(bot_state_t *state) {
     return;
   }
   char note[192];
-  if (!updater_failback_note(note, sizeof(note))) snprintf(note, sizeof(note), "reason unknown");
+  if (!updater_failback_note(note, sizeof(note))) usnprintf(note, sizeof(note), "reason unknown");
   log_message(L_INFO, state, "[UPGRADE] The upgrade to %s did not hold, back on %s: %s\n", want,
               BOT_VERSION, note);
 }
@@ -696,14 +688,14 @@ static const char *cron_helper_run_arg(const char *exe, const char **fail) {
 static void cron_note(int rc, time_t now) {
   char next[sizeof(g_cron_status)];
   g_cron_ours = rc == 0;
-  if (rc == 0) snprintf(next, sizeof(next), "yes");
-  else if (rc == 10) snprintf(next, sizeof(next), "manual");
-  else if (rc == 11 || (rc == 3 && g_cron_wanted != 1)) snprintf(next, sizeof(next), "no");
-  else if (rc == 3) snprintf(next, sizeof(next), "failed:no crontab tool");
-  else if (rc == 4) snprintf(next, sizeof(next), "failed:unsafe path");
-  else if (rc == CRON_RC_BUSY) snprintf(next, sizeof(next), "busy");
-  else snprintf(next, sizeof(next), "failed:cannot read crontab");
-  snprintf(g_cron_status, sizeof(g_cron_status), "%s", next);
+  if (rc == 0) usnprintf(next, sizeof(next), "yes");
+  else if (rc == 10) usnprintf(next, sizeof(next), "manual");
+  else if (rc == 11 || (rc == 3 && g_cron_wanted != 1)) usnprintf(next, sizeof(next), "no");
+  else if (rc == 3) usnprintf(next, sizeof(next), "failed:no crontab tool");
+  else if (rc == 4) usnprintf(next, sizeof(next), "failed:unsafe path");
+  else if (rc == CRON_RC_BUSY) usnprintf(next, sizeof(next), "busy");
+  else usnprintf(next, sizeof(next), "failed:cannot read crontab");
+  usnprintf(g_cron_status, sizeof(g_cron_status), "%s", next);
   /* Ours: look at the stamp in this same pass, so a host whose cron is dead
    * stays "silent" instead of reading "yes" for a minute after every check. */
   g_cron_stat = g_cron_ours ? 0 : now;
@@ -721,7 +713,7 @@ static void cron_note(int rc, time_t now) {
  * killed could not remove them, and they hold a copy of the crontab. */
 static void cron_work_rm(pid_t pid) {
   char pre[48];
-  int n = snprintf(pre, sizeof(pre), ".upgrade.cron.%ld.", (long)pid);
+  int n = usnprintf(pre, sizeof(pre), ".upgrade.cron.%ld.", (long)pid);
   if (n <= 0 || n >= (int)sizeof(pre)) return;
   DIR *d = opendir(".");
   if (!d) return;
@@ -751,7 +743,7 @@ void updater_cron_set(bool on) {
 bool updater_cron_tick(const char *exe) {
   time_t now = time(NULL);
   char before[sizeof(g_cron_status)];
-  snprintf(before, sizeof(before), "%s", g_cron_status);
+  usnprintf(before, sizeof(before), "%s", g_cron_status);
   if (g_cron_pid > 0) {
     int st = 0;
     pid_t r = waitpid(g_cron_pid, &st, WNOHANG);
@@ -768,7 +760,7 @@ bool updater_cron_tick(const char *exe) {
     const char *fail = NULL;
     const char *arg = cron_helper_run_arg(exe, &fail);
     if (!arg) {
-      snprintf(g_cron_status, sizeof(g_cron_status), "failed:%s", fail);
+      usnprintf(g_cron_status, sizeof(g_cron_status), "failed:%s", fail);
       g_cron_next = now + CRON_CHECK_SECS;
     } else {
       pid_t pid = fork();
@@ -784,7 +776,7 @@ bool updater_cron_tick(const char *exe) {
         g_cron_started = now;
       } else {
         remove(CRON_HELPER);
-        snprintf(g_cron_status, sizeof(g_cron_status), "failed:cannot start the helper");
+        usnprintf(g_cron_status, sizeof(g_cron_status), "failed:cannot start the helper");
       }
       /* Set before it finishes: an order that arrives meanwhile clears this, and
        * must not be overwritten when this child ends. */
@@ -796,7 +788,7 @@ bool updater_cron_tick(const char *exe) {
     struct stat cs;
     g_cron_stat = now;
     bool quiet = stat(".cron.seen", &cs) != 0 || now - cs.st_mtime > CRON_SILENT_SECS;
-    snprintf(g_cron_status, sizeof(g_cron_status), "%s", quiet ? "silent" : "yes");
+    usnprintf(g_cron_status, sizeof(g_cron_status), "%s", quiet ? "silent" : "yes");
   }
   return strcmp(before, g_cron_status) != 0;
 }
@@ -839,7 +831,7 @@ bool updater_install_in_progress(void) {
   char *phase = strchr(line, '|');
   if (!phase || strncmp(phase + 1, "installing|", 11) != 0) return false;
   long long since = 0, pid = 0;
-  if (sscanf(phase + 12, "%lld|%lld", &since, &pid) != 2 || pid <= 0) return false;
+  if (usscanf(phase + 12, "%lld|%lld", &since, &pid) != 2 || pid <= 0) return false;
   if (time(NULL) - since > UPGRADE_BUILD_SECS + 60) return false;
   return kill((pid_t)pid, 0) == 0;
 }
@@ -851,9 +843,9 @@ bool updater_install_in_progress(void) {
 bool updater_hub_rollback(bot_state_t *state, const char *reason) {
   if (!state) return false;
   char prev_exe[PATH_MAX + 8], prev_cfg[PATH_MAX];
-  if (snprintf(prev_exe, sizeof(prev_exe), "%s%s", state->executable_path,
+  if (usnprintf(prev_exe, sizeof(prev_exe), "%s%s", state->executable_path,
                UPGRADE_PREV_SUFFIX) >= (int)sizeof(prev_exe) ||
-      snprintf(prev_cfg, sizeof(prev_cfg), "%s%s", CONFIG_FILE,
+      usnprintf(prev_cfg, sizeof(prev_cfg), "%s%s", CONFIG_FILE,
                UPGRADE_PREV_SUFFIX) >= (int)sizeof(prev_cfg))
     return false;
   if (access(prev_exe, X_OK) != 0) {
@@ -1047,7 +1039,7 @@ static int stage_fetch_tick(void *data, curl_off_t total, curl_off_t now, curl_o
   last = pct;
   said = t;
   char note[16];
-  snprintf(note, sizeof(note), "%d%%", pct);
+  usnprintf(note, sizeof(note), "%d%%", pct);
   stage_say("fetching", "", note);
   return 0;
 }
@@ -1135,7 +1127,7 @@ static bool verify_sha256(const char *filepath, const char *expected_hash) {
   char hex_hash[EVP_MAX_MD_SIZE * 2 + 1];
   int offset = 0;
   for (unsigned int i = 0; i < hash_len; i++) {
-    int written = snprintf(hex_hash + offset,
+    int written = usnprintf(hex_hash + offset,
                            sizeof(hex_hash) - (size_t)offset,
                            "%02x", hash[i]);
     if (written > 0)
@@ -1167,9 +1159,9 @@ static bool check_dependency(const char *dep) {
 
   if (strcmp(dep, "gcc") == 0 || strcmp(dep, "make") == 0 ||
       strcmp(dep, "tar") == 0 || strcmp(dep, "bash") == 0) {
-    snprintf(command, sizeof(command), "command -v %s >/dev/null 2>&1", dep);
+    usnprintf(command, sizeof(command), "command -v %s >/dev/null 2>&1", dep);
   } else {
-    snprintf(command, sizeof(command),
+    usnprintf(command, sizeof(command),
              "pkg-config --exists %s >/dev/null 2>&1 || "
              "echo '#include <%s.h>' | gcc -E - >/dev/null 2>&1",
              dep, dep);
@@ -1222,7 +1214,7 @@ static bool updater_set_tree(const char *variant) {
   if (!variant || !variant[0] || strlen(variant) > 7 ||
       strpbrk(variant, "/;|&`$ \t\r\n"))
     return false;
-  return snprintf(g_update_tree, sizeof(g_update_tree), "%s/%s", root,
+  return usnprintf(g_update_tree, sizeof(g_update_tree), "%s/%s", root,
                   variant) < (int)sizeof(g_update_tree);
 }
 
@@ -1303,8 +1295,8 @@ static char *fetch_verified_manifest(const char **err) {
     return NULL;
   }
   char man_url[1024], sig_url[1024];
-  snprintf(man_url, sizeof(man_url), "%s/releases.txt", g_update_tree);
-  snprintf(sig_url, sizeof(sig_url), "%s/releases.sig", g_update_tree);
+  usnprintf(man_url, sizeof(man_url), "%s/releases.txt", g_update_tree);
+  usnprintf(sig_url, sizeof(sig_url), "%s/releases.sig", g_update_tree);
   if (!fetch_url(man_url, &man)) {
     free(pub);
     if (man.buffer) free(man.buffer);
@@ -1369,7 +1361,7 @@ void updater_check_for_updates(bot_state_t *state, const char *nick) {
     }
 
     char version[64], date[64], url[512], hash[128], deps[256];
-    if (sscanf(line, "%63s %63s %511s %127s %255s", version, date, url, hash,
+    if (usscanf(line, "%63s %63s %511s %127s %255s", version, date, url, hash,
                deps) == 5) {
       if (updater_version_cmp(version, BOT_VERSION) > 0) {
         updates_found++;
@@ -1377,14 +1369,14 @@ void updater_check_for_updates(bot_state_t *state, const char *nick) {
         bool all_deps_ok = true;
 
         char deps_copy[256];
-        snprintf(deps_copy, sizeof(deps_copy), "%s", deps);
+        usnprintf(deps_copy, sizeof(deps_copy), "%s", deps);
         char *saveptr_dep;
         char *dep = strtok_r(deps_copy, ",", &saveptr_dep);
 
         while (dep) {
           if (!check_dependency(dep)) {
             if (all_deps_ok) {
-              snprintf(deps_status, sizeof(deps_status), "[FAILED: %s", dep);
+              usnprintf(deps_status, sizeof(deps_status), "[FAILED: %s", dep);
             } else {
               strncat(deps_status, ", ",
                       sizeof(deps_status) - strlen(deps_status) - 1);
@@ -1450,10 +1442,10 @@ int updater_check_cli(const char *variant) {
   for (char *line = strtok_r(manifest, "\n", &saveptr); line;
        line = strtok_r(NULL, "\n", &saveptr)) {
     char version[64];
-    if (line[0] == '#' || sscanf(line, "%63s", version) != 1) continue;
+    if (line[0] == '#' || usscanf(line, "%63s", version) != 1) continue;
     rows++;
     if (!newest[0] || updater_version_cmp(version, newest) > 0)
-      snprintf(newest, sizeof(newest), "%s", version);
+      usnprintf(newest, sizeof(newest), "%s", version);
   }
   free(manifest);
   printf("checkupdate: OK %s manifest verified: %d release row(s), newest %s, "
@@ -1483,7 +1475,7 @@ void updater_perform_upgrade(bot_state_t *state, const char *nick,
    * hub-driven upgrade, with this id instead of a run's.  On success this does
    * not return. */
   char id[64];
-  snprintf(id, sizeof(id), "local-%lld", (long long)time(NULL));
+  usnprintf(id, sizeof(id), "local-%lld", (long long)time(NULL));
   irc_printf(state, "PRIVMSG %s :Installing %s...\r\n", nick, version_to_install);
   const char *err = NULL;
   if (!updater_hub_commit(state, id, version_to_install, "", &err))
@@ -1587,7 +1579,7 @@ static bool host_cpu_has(const char *f) {
           continue;
         const char *colon = strchr(line, ':');
         if (!colon) continue;
-        snprintf(flags, sizeof(flags), " %s", colon + 1);
+        usnprintf(flags, sizeof(flags), " %s", colon + 1);
         flags[strcspn(flags, "\r\n")] = '\0';
         size_t fl = strlen(flags);
         if (fl + 1 < sizeof(flags)) {
@@ -1602,7 +1594,7 @@ static bool host_cpu_has(const char *f) {
   if (!flags[0]) return true;
   if (strcmp(f, "neon") == 0) f = "asimd";
   char needle[80];
-  snprintf(needle, sizeof(needle), " %s ", f);
+  usnprintf(needle, sizeof(needle), " %s ", f);
   return strstr(flags, needle) != NULL;
 }
 
@@ -1615,7 +1607,7 @@ static const char *row_cpu_missing(const manifest_row_t *r) {
   char arch[32];
   updater_host_arch(arch, sizeof(arch));
   char work[256];
-  snprintf(work, sizeof(work), "%s", r->cpu);
+  usnprintf(work, sizeof(work), "%s", r->cpu);
   char *save = NULL;
   for (char *e = strtok_r(work, ",", &save); e; e = strtok_r(NULL, ",", &save)) {
     const char *feat = e;
@@ -1626,7 +1618,7 @@ static const char *row_cpu_missing(const manifest_row_t *r) {
       feat = colon + 1;
     }
     if (!feat[0] || host_cpu_has(feat)) continue;
-    snprintf(miss, sizeof(miss), "%s", feat);
+    usnprintf(miss, sizeof(miss), "%s", feat);
     return miss;
   }
   return NULL;
@@ -1644,19 +1636,19 @@ static bool row_fits_host(const manifest_row_t *r, char *why, size_t why_size) {
   updater_host_libc(libc, sizeof(libc));
   if (why && why_size) why[0] = '\0';
   if (strcmp(r->arch, "any") != 0 && strcasecmp(r->arch, arch) != 0) {
-    if (why) snprintf(why, why_size, "no artifact for this host arch/libc");
+    if (why) usnprintf(why, why_size, "no artifact for this host arch/libc");
     return false;
   }
   bool linux_host = strcmp(libc, "gnu") == 0 || strcmp(libc, "musl") == 0;
   bool bin = strcasecmp(r->kind, "bin") == 0;
   if (strcmp(r->libc, "any") == 0 ? (bin && !linux_host) : strcasecmp(r->libc, libc) != 0) {
-    if (why) snprintf(why, why_size, "no artifact for this host arch/libc");
+    if (why) usnprintf(why, why_size, "no artifact for this host arch/libc");
     return false;
   }
   const char *g = host_glibc();
   if (bin && strcasecmp(r->libc, "gnu") == 0 && g && r->libc_min[0] && strcmp(r->libc_min, "-") != 0 &&
       updater_version_cmp(g, r->libc_min) < 0) {
-    if (why) snprintf(why, why_size, "this host's glibc %s is older than the gnu build's %s", g, r->libc_min);
+    if (why) usnprintf(why, why_size, "this host's glibc %s is older than the gnu build's %s", g, r->libc_min);
     return false;
   }
   /* Column 13: every library the gnu build needs, with the versions it
@@ -1664,7 +1656,7 @@ static bool row_fits_host(const manifest_row_t *r, char *why, size_t why_size) {
    * downloaded (plan §4a). */
   char miss[320];
   if (bin && strcmp(r->libc, "any") != 0 && !en_check(r->needs, miss, sizeof(miss))) {
-    if (why) snprintf(why, why_size, "the gnu build needs %s", miss);
+    if (why) usnprintf(why, why_size, "the gnu build needs %s", miss);
     return false;
   }
   return true;
@@ -1689,7 +1681,7 @@ static bool row_deps_ok(const manifest_row_t *r, char *failed, size_t failed_siz
   if (failed && failed_size) failed[0] = '\0';
   if (strcasecmp(r->deps, "none") == 0) return true;
   char deps_copy[256];
-  snprintf(deps_copy, sizeof(deps_copy), "%s", r->deps);
+  usnprintf(deps_copy, sizeof(deps_copy), "%s", r->deps);
   bool all_ok = true;
   char *saveptr = NULL;
   for (char *dep = strtok_r(deps_copy, ",", &saveptr); dep;
@@ -1714,7 +1706,7 @@ static int manifest_candidates(char *manifest, const char *version, manifest_row
                                char *reason, size_t reason_size) {
   int n = 0;
   char missing[256] = "";
-  snprintf(reason, reason_size, "requested version is not in the manifest");
+  usnprintf(reason, reason_size, "requested version is not in the manifest");
 
   char *saveptr = NULL;
   for (char *line = strtok_r(manifest, "\n", &saveptr); line;
@@ -1726,43 +1718,43 @@ static int manifest_candidates(char *manifest, const char *version, manifest_row
     char date[64];
     /* Columns 6-12 are optional: an older 5-column manifest yields a source
      * artifact that fits any host and may be installed from any version. */
-    snprintf(row.kind, sizeof(row.kind), "src");
-    snprintf(row.arch, sizeof(row.arch), "any");
-    snprintf(row.libc, sizeof(row.libc), "any");
-    snprintf(row.min_from, sizeof(row.min_from), "*");
-    snprintf(row.cpu, sizeof(row.cpu), "-");
-    snprintf(row.libc_min, sizeof(row.libc_min), "-");
-    snprintf(row.needs, sizeof(row.needs), "-");
-    int f = sscanf(line, "%63s %63s %511s %127s %255s %7s %31s %15s %63s %255s %llu %15s %511s",
+    usnprintf(row.kind, sizeof(row.kind), "src");
+    usnprintf(row.arch, sizeof(row.arch), "any");
+    usnprintf(row.libc, sizeof(row.libc), "any");
+    usnprintf(row.min_from, sizeof(row.min_from), "*");
+    usnprintf(row.cpu, sizeof(row.cpu), "-");
+    usnprintf(row.libc_min, sizeof(row.libc_min), "-");
+    usnprintf(row.needs, sizeof(row.needs), "-");
+    int f = usscanf(line, "%63s %63s %511s %127s %255s %7s %31s %15s %63s %255s %llu %15s %511s",
                    row.version, date, row.url, row.hash, row.deps, row.kind,
                    row.arch, row.libc, row.min_from, row.cpu, &row.size, row.libc_min, row.needs);
     if (f < 5) continue;
     if (!version_eq(row.version, version)) continue;
 
     if (!validate_url(row.url)) {
-      snprintf(reason, reason_size, "untrusted artifact URL in manifest");
+      usnprintf(reason, reason_size, "untrusted artifact URL in manifest");
       continue;
     }
     char nofit[400];
     if (!row_fits_host(&row, nofit, sizeof(nofit))) {
-      snprintf(reason, reason_size, "%s", nofit);
+      usnprintf(reason, reason_size, "%s", nofit);
       continue;
     }
     const char *lacks = row_cpu_missing(&row);
     if (lacks) {
-      snprintf(reason, reason_size, "this CPU lacks %s, which the %s build needs",
+      usnprintf(reason, reason_size, "this CPU lacks %s, which the %s build needs",
                lacks, g_select_variant ? g_select_variant : updater_host_variant());
       continue;
     }
     if (strcmp(row.min_from, "*") != 0 &&
         updater_version_cmp(BOT_VERSION, row.min_from) < 0) {
-      snprintf(reason, reason_size,
+      usnprintf(reason, reason_size,
                "running version is below the artifact's min_from %s",
                row.min_from);
       continue;
     }
     if (!row_deps_ok(&row, missing, sizeof(missing))) {
-      snprintf(reason, reason_size, "missing build dependencies: %s", missing);
+      usnprintf(reason, reason_size, "missing build dependencies: %s", missing);
       continue;
     }
     if (n >= max) continue;
@@ -1799,35 +1791,35 @@ static bool hub_local_check(const bot_state_t *state, const char *target_ver,
                             char *reason, size_t reason_size) {
   if (!want_variant[0] || strpbrk(want_variant, "/;|&`$ \t\r\n") ||
       strlen(want_variant) > 7) {
-    snprintf(reason, reason_size, "rejected malformed variant from hub");
+    usnprintf(reason, reason_size, "rejected malformed variant from hub");
     return false;
   }
   /* Same downgrade guard as the standalone path: a validly signed but stale
    * manifest must not be able to walk us back onto a known-bad build. */
   int cmp = updater_version_cmp(target_ver, BOT_VERSION);
   if (cmp < 0) {
-    snprintf(reason, reason_size, "target is older than the running version");
+    usnprintf(reason, reason_size, "target is older than the running version");
     return false;
   }
   if (cmp == 0 && strcmp(want_variant, updater_host_variant()) == 0) {
-    snprintf(reason, reason_size, "already running the target version");
+    usnprintf(reason, reason_size, "already running the target version");
     return false;
   }
   if (min_from && min_from[0] && strcmp(min_from, "*") != 0 &&
       updater_version_cmp(BOT_VERSION, min_from) < 0) {
     /* The hub walks the intermediate releases when it sees this. */
-    snprintf(reason, reason_size,
+    usnprintf(reason, reason_size,
              "running version is below the target's min_from");
     return false;
   }
   /* An unattended restart needs the machine-bound password file; without it
    * the new binary would stop at a password prompt with nobody to answer. */
   if (access(PASS_FILE, R_OK) != 0) {
-    snprintf(reason, reason_size, "no " PASS_FILE "; cannot restart unattended");
+    usnprintf(reason, reason_size, "no " PASS_FILE "; cannot restart unattended");
     return false;
   }
   if (state->executable_path[0] != '/') {
-    snprintf(reason, reason_size, "executable path is not absolute");
+    usnprintf(reason, reason_size, "executable path is not absolute");
     return false;
   }
   return true;
@@ -1841,7 +1833,7 @@ static bool hub_local_check(const bot_state_t *state, const char *target_ver,
 static bool hub_set_tree(const char *want_variant, char *reason,
                          size_t reason_size) {
   if (!updater_set_tree(want_variant)) {
-    snprintf(reason, reason_size, "rejected malformed release variant");
+    usnprintf(reason, reason_size, "rejected malformed release variant");
     return false;
   }
   return true;
@@ -1866,10 +1858,10 @@ static bool hub_set_tree(const char *want_variant, char *reason,
 static bool preflight_tool(const char *name) {
   const char *path = getenv("PATH");
   char work[1024], full[1100];
-  snprintf(work, sizeof(work), "%s", path && path[0] ? path : "/usr/bin:/bin");
+  usnprintf(work, sizeof(work), "%s", path && path[0] ? path : "/usr/bin:/bin");
   char *save = NULL;
   for (char *d = strtok_r(work, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
-    snprintf(full, sizeof(full), "%s/%s", d, name);
+    usnprintf(full, sizeof(full), "%s/%s", d, name);
     if (access(full, X_OK) == 0) return true;
   }
   return false;
@@ -1888,7 +1880,7 @@ static bool preflight_dir_probe(char *reason, size_t reason_size, const char *di
   (void)unlink(probe);
   (void)unlink(moved);
   if (!ok)
-    snprintf(reason, reason_size, "dir: cannot write %.160s: %s", dir, strerror(err));
+    usnprintf(reason, reason_size, "dir: cannot write %.*s: %s", uprec(dir, 160), dir, strerror(err));
   return ok;
 }
 
@@ -1898,11 +1890,11 @@ static bool preflight_dir_probe(char *reason, size_t reason_size, const char *di
 static bool preflight_exe(const char *exe, char *reason, size_t reason_size) {
   struct stat st;
   if (stat(exe, &st) != 0) {
-    snprintf(reason, reason_size, "exe: cannot read %.160s: %s", exe, strerror(errno));
+    usnprintf(reason, reason_size, "exe: cannot read %.*s: %s", uprec(exe, 160), exe, strerror(errno));
     return false;
   }
   if (st.st_uid != geteuid()) {
-    snprintf(reason, reason_size, "exe: cannot replace %.160s: owned by another user", exe);
+    usnprintf(reason, reason_size, "exe: cannot replace %.*s: owned by another user", uprec(exe, 160), exe);
     return false;
   }
   const char *probe = ".upgrade.probe3";
@@ -1911,7 +1903,7 @@ static bool preflight_exe(const char *exe, char *reason, size_t reason_size) {
   int err = errno;
   (void)unlink(probe);
   if (rc != 0 && (err == EPERM || err == EACCES)) {
-    snprintf(reason, reason_size, "exe: cannot replace %.160s: %s", exe, strerror(err));
+    usnprintf(reason, reason_size, "exe: cannot replace %.*s: %s", uprec(exe, 160), exe, strerror(err));
     return false;
   }
   return true;
@@ -1927,11 +1919,11 @@ static bool preflight_space(const char *dir, const char *exe, const char *cfg,
   struct statvfs sv;
   if (statvfs(".", &sv) != 0) return true; /* unknown: the stage will tell */
   if (sv.f_flag & ST_NOEXEC) {
-    snprintf(reason, reason_size, "exec: %.160s is mounted noexec", dir);
+    usnprintf(reason, reason_size, "exec: %.*s is mounted noexec", uprec(dir, 160), dir);
     return false;
   }
   if (sv.f_files > 0 && sv.f_favail < UPGRADE_MIN_INODES) {
-    snprintf(reason, reason_size, "disk: no free inodes in %.160s", dir);
+    usnprintf(reason, reason_size, "disk: no free inodes in %.*s", uprec(dir, 160), dir);
     return false;
   }
   unsigned long long need = size;
@@ -1944,8 +1936,8 @@ static bool preflight_space(const char *dir, const char *exe, const char *cfg,
   need += UPGRADE_SPACE_MARGIN;
   unsigned long long have = (unsigned long long)sv.f_bavail * sv.f_frsize;
   if (have < need) {
-    snprintf(reason, reason_size, "disk: needs %llu MB in %.160s, has %llu MB",
-             need / (1024 * 1024) + 1, dir, have / (1024 * 1024));
+    usnprintf(reason, reason_size, "disk: needs %llu MB in %.*s, has %llu MB",
+             need / (1024 * 1024) + 1, uprec(dir, 160), dir, have / (1024 * 1024));
     return false;
   }
   return true;
@@ -1976,11 +1968,11 @@ static bool preflight_artifact(const char *url, char *reason, size_t reason_size
   const char *name = slash ? slash + 1 : url;
   if (code >= 400) {
     if (code == 405 || code == 501) return true;
-    snprintf(reason, reason_size, "net: %ld from %.120s", code, name);
+    usnprintf(reason, reason_size, "net: %ld from %.*s", code, uprec(name, 120), name);
     return false;
   }
   if (res != CURLE_OK) {
-    snprintf(reason, reason_size, "net: cannot reach %.120s: %s", name, curl_easy_strerror(res));
+    usnprintf(reason, reason_size, "net: cannot reach %.*s: %s", uprec(name, 120), name, curl_easy_strerror(res));
     return false;
   }
   return true;
@@ -1990,17 +1982,17 @@ static bool preflight_host(const char *exe, const char *cfg, const char *url,
                            unsigned long long size, const char *kind,
                            const char *variant, char *reason, size_t reason_size) {
   char dir[512];
-  if (!getcwd(dir, sizeof(dir))) snprintf(dir, sizeof(dir), ".");
+  if (!getcwd(dir, sizeof(dir))) usnprintf(dir, sizeof(dir), ".");
   bool is_bin = strcasecmp(kind, "bin") == 0;
   if (!preflight_space(dir, exe, cfg, size, is_bin, variant, reason, reason_size)) return false;
   if (!preflight_dir_probe(reason, reason_size, dir)) return false;
   if (!preflight_exe(exe, reason, reason_size)) return false;
   if (access("/bin/bash", X_OK) != 0) {
-    snprintf(reason, reason_size, "tool: /bin/bash not found");
+    usnprintf(reason, reason_size, "tool: /bin/bash not found");
     return false;
   }
   if (!preflight_tool("tar")) {
-    snprintf(reason, reason_size, "tool: tar not found");
+    usnprintf(reason, reason_size, "tool: tar not found");
     return false;
   }
   return preflight_artifact(url, reason, reason_size);
@@ -2021,7 +2013,7 @@ bool updater_hub_prepare_check(bot_state_t *state, const char *target_ver,
   char *manifest = fetch_verified_manifest(&verr);
   g_fetch_quick = 0;
   if (!manifest) {
-    snprintf(reason, reason_size, "%s", verr ? verr : "manifest fetch failed");
+    usnprintf(reason, reason_size, "%s", verr ? verr : "manifest fetch failed");
     return false;
   }
   manifest_row_t row;
@@ -2048,7 +2040,7 @@ bool updater_hub_prepare_check(bot_state_t *state, const char *target_ver,
         free(om);
         if (fits) {
           size_t rl = strlen(reason);
-          snprintf(reason + rl, reason_size - rl,
+          usnprintf(reason + rl, reason_size - rl,
                    " — the %s build fits: select this node with =%s", other,
                    other);
         }
@@ -2061,7 +2053,7 @@ bool updater_hub_prepare_check(bot_state_t *state, const char *target_ver,
   g_select_variant = NULL;
   const char *slash = strrchr(row.url, '/');
   if (strncmp(slash ? slash + 1 : row.url, "ircbot-", 7) != 0) {
-    snprintf(reason, reason_size, "manifest artifact is not a ircbot release");
+    usnprintf(reason, reason_size, "manifest artifact is not a ircbot release");
     return false;
   }
   return preflight_host(state->executable_path, CONFIG_FILE, row.url, row.size,
@@ -2156,7 +2148,7 @@ static bool staged_selftest(const char *archive, char *err, size_t err_size) {
   const char *rm[] = {"/bin/rm", "-rf", dir, NULL};
   run_bounded(rm, 30, NULL, 0);
   if (mkdir(dir, 0700) != 0) {
-    snprintf(err, err_size, "could not stage the new build for its selftest");
+    usnprintf(err, err_size, "could not stage the new build for its selftest");
     return false;
   }
   char out[256];
@@ -2165,22 +2157,22 @@ static bool staged_selftest(const char *archive, char *err, size_t err_size) {
   if (access("/bin/tar", X_OK) != 0) tar[0] = "/usr/bin/tar";
   if (run_bounded(tar, 60, out, sizeof(out)) != 0) {
     run_bounded(rm, 30, NULL, 0);
-    snprintf(err, err_size, "could not unpack the new build for its selftest");
+    usnprintf(err, err_size, "could not unpack the new build for its selftest");
     return false;
   }
   char bin[64];
-  snprintf(bin, sizeof(bin), "%s/ircbot", dir);
+  usnprintf(bin, sizeof(bin), "%s/ircbot", dir);
   const char *st[] = {bin, "-selftest", NULL};
   int rc = run_bounded(st, UPGRADE_SELFTEST_SECS, out, sizeof(out));
   run_bounded(rm, 30, NULL, 0);
   if (rc != 0) {
     if (out[0])
-      snprintf(err, err_size, "new build failed its selftest: %.160s", out);
+      usnprintf(err, err_size, "new build failed its selftest: %.*s", uprec(out, 160), out);
     else if (rc < 0)
-      snprintf(err, err_size, "new build failed its selftest: timed out after %d s",
+      usnprintf(err, err_size, "new build failed its selftest: timed out after %d s",
                UPGRADE_SELFTEST_SECS);
     else
-      snprintf(err, err_size, "new build failed its selftest: exited with %d", rc);
+      usnprintf(err, err_size, "new build failed its selftest: exited with %d", rc);
     return false;
   }
   return true;
@@ -2230,7 +2222,7 @@ static void stage_rm(void) {
   if (access(STAGE_DIR, F_OK) != 0) return;
   static unsigned n = 0;
   char aside[96];
-  snprintf(aside, sizeof(aside), STAGE_ASIDE "%ld.%u", (long)getpid(), ++n);
+  usnprintf(aside, sizeof(aside), STAGE_ASIDE "%ld.%u", (long)getpid(), ++n);
   if (rename(STAGE_DIR, aside) == 0) {
     stage_rm_detached(aside);
     return;
@@ -2242,7 +2234,7 @@ static void stage_rm(void) {
 /* In the child: one line, atomically, for the parent to read. */
 static void stage_say(const char *phase, const char *code, const char *note) {
   char clean[192];
-  snprintf(clean, sizeof(clean), "%s", note ? note : "");
+  usnprintf(clean, sizeof(clean), "%s", note ? note : "");
   for (char *c = clean; *c; c++)
     if (*c == '|' || *c == '\r' || *c == '\n') *c = ' ';
   FILE *f = fopen(STAGE_DIR "/status.tmp", "w");
@@ -2263,7 +2255,7 @@ static void stage_count_c(const char *dir, int *total, int *done) {
     (*total)++;
     for (size_t i = 0; i < sizeof(where) / sizeof(where[0]); i++) {
       char obj[512];
-      snprintf(obj, sizeof(obj), "%s/%s%.*s.o", dir, where[i], (int)(n - 2), e->d_name);
+      usnprintf(obj, sizeof(obj), "%s/%s%.*s.o", dir, where[i], (int)(n - 2), e->d_name);
       if (access(obj, F_OK) == 0) {
         (*done)++;
         break;
@@ -2276,13 +2268,13 @@ static void stage_count_c(const char *dir, int *total, int *done) {
 /* Crates cargo has got to, against the packages its lock file names. */
 static void stage_count_crates(const char *dir, int *total, int *done) {
   char path[512], line[64];
-  snprintf(path, sizeof(path), "%s/Cargo.lock", dir);
+  usnprintf(path, sizeof(path), "%s/Cargo.lock", dir);
   FILE *f = fopen(path, "r");
   if (!f) return;
   while (fgets(line, sizeof(line), f))
     if (strncmp(line, "[[package]]", 11) == 0) (*total)++;
   fclose(f);
-  snprintf(path, sizeof(path), "%s/target/release/.fingerprint", dir);
+  usnprintf(path, sizeof(path), "%s/target/release/.fingerprint", dir);
   DIR *d = opendir(path);
   if (!d) return;
   struct dirent *e;
@@ -2301,7 +2293,7 @@ static void stage_build_tick(void) {
   said = t;
   char path[512], note[64];
   int total = 0, done = 0;
-  snprintf(path, sizeof(path), "%s/Cargo.toml", g_stage_build);
+  usnprintf(path, sizeof(path), "%s/Cargo.toml", g_stage_build);
   bool crates = access(path, R_OK) == 0;
   if (crates) stage_count_crates(g_stage_build, &total, &done);
   else stage_count_c(g_stage_build, &total, &done);
@@ -2309,10 +2301,10 @@ static void stage_build_tick(void) {
   if (done > total) done = total;
   int pct = done * 100 / total;
   if (pct > 99) pct = 99;
-  snprintf(note, sizeof(note), "%s%d%% %d of %d %s", crates ? "~" : "", pct, done, total,
+  usnprintf(note, sizeof(note), "%s%d%% %d of %d %s", crates ? "~" : "", pct, done, total,
            crates ? "crates" : "files");
   if (strcmp(note, last) == 0) return;
-  snprintf(last, sizeof(last), "%s", note);
+  usnprintf(last, sizeof(last), "%s", note);
   stage_say("building", "src", note);
 }
 
@@ -2335,7 +2327,7 @@ static bool stage_one(const manifest_row_t *row, const char **code, char *why, s
 #define STAGE_NO(c, ...)                         \
   do {                                           \
     *code = (c);                                 \
-    snprintf(why, why_size, __VA_ARGS__);        \
+    usnprintf(why, why_size, __VA_ARGS__);        \
     run_bounded(rmb, 60, NULL, 0);               \
     return false;                                \
   } while (0)
@@ -2352,24 +2344,24 @@ static bool stage_one(const manifest_row_t *row, const char **code, char *why, s
   if (run_bounded(tar, 120, out, sizeof(out)) != 0)
     STAGE_NO("archive", "could not unpack the artifact");
   char bin[256];
-  snprintf(bin, sizeof(bin), "%s/ircbot", bdir);
+  usnprintf(bin, sizeof(bin), "%s/ircbot", bdir);
   if (!is_bin) {
     stage_say("building", "src", "");
     g_stage_build = bdir;
     char cargo[256];
-    snprintf(cargo, sizeof(cargo), "%s/Cargo.toml", bdir);
+    usnprintf(cargo, sizeof(cargo), "%s/Cargo.toml", bdir);
     int rc;
     if (access(cargo, R_OK) == 0) {
       const char *cb[] = {"cargo", "build", "--release", "--manifest-path", cargo, NULL};
       rc = run_bounded(cb, UPGRADE_BUILD_SECS - 60, out, sizeof(out));
-      snprintf(bin, sizeof(bin), "%s/target/release/ircbot", bdir);
+      usnprintf(bin, sizeof(bin), "%s/target/release/ircbot", bdir);
     } else {
       const char *mk[] = {"make", "-C", bdir, NULL};
       rc = run_bounded(mk, UPGRADE_BUILD_SECS - 60, out, sizeof(out));
     }
     g_stage_build = NULL;
     if (rc < 0) STAGE_NO("build", "the build ran past its limit");
-    if (rc != 0 || access(bin, F_OK) != 0) STAGE_NO("build", "the build failed: %.200s", out);
+    if (rc != 0 || access(bin, F_OK) != 0) STAGE_NO("build", "the build failed: %.*s", uprec(out, 200), out);
   }
   if (access(bin, F_OK) != 0) STAGE_NO("archive", "the artifact holds no ircbot binary");
   (void)chmod(bin, 0700);
@@ -2377,8 +2369,8 @@ static bool stage_one(const manifest_row_t *row, const char **code, char *why, s
   const char *st[] = {bin, "-selftest", NULL};
   int rc = run_bounded(st, UPGRADE_SELFTEST_SECS, out, sizeof(out));
   if (rc != 0)
-    STAGE_NO("selftest", "new build failed its selftest: %.200s",
-             out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"));
+    STAGE_NO("selftest", "new build failed its selftest: %.*s",
+             uprec(out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"), 200), out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"));
   if (rename(bin, STAGE_DIR "/new") != 0) STAGE_NO("dir", "could not keep the staged build");
 #undef STAGE_NO
   run_bounded(rmb, 60, NULL, 0);
@@ -2414,18 +2406,18 @@ static void stage_child(const char *ver, const char *variant, const char *exe) {
   for (int i = 0; i < n; i++) {
     if (stage_one(&rows[i], &code, why, sizeof(why))) {
       char note[sizeof(fell) + 8];
-      snprintf(note, sizeof(note), "%s%s", row_label(&rows[i]), fell);
+      usnprintf(note, sizeof(note), "%s%s", row_label(&rows[i]), fell);
       stage_say("staged", strcasecmp(rows[i].kind, "bin") == 0 ? "bin" : "src", note);
       _exit(0);
     }
     if (i + 1 < n) {
       char note[400];
-      snprintf(note, sizeof(note), "the %s build: %.300s; trying the %s build", row_label(&rows[i]),
-               why, row_label(&rows[i + 1]));
+      usnprintf(note, sizeof(note), "the %s build: %.*s; trying the %s build", row_label(&rows[i]),
+               uprec(why, 300), why, row_label(&rows[i + 1]));
       stage_say("fetching", "", note);
       size_t used = strlen(fell);
       if (used + 1 < sizeof(fell))
-        snprintf(fell + used, sizeof(fell) - used, "; the %s build: %.120s", row_label(&rows[i]), why);
+        usnprintf(fell + used, sizeof(fell) - used, "; the %s build: %.*s", row_label(&rows[i]), uprec(why, 120), why);
     }
   }
   stage_fail(code, why);
@@ -2459,16 +2451,16 @@ void updater_stage_start(const char *exe, const char *id, const char *ver, const
   if (g_stage_id[0] && strcmp(g_stage_id, id) == 0 && (g_stage_pid > 0 || g_stage_ready)) return;
   updater_stage_clear();
   stage_rm();
-  snprintf(g_stage_id, sizeof(g_stage_id), "%s", id);
-  snprintf(g_stage_ver, sizeof(g_stage_ver), "%s", ver);
-  snprintf(g_stage_phase, sizeof(g_stage_phase), "fetching");
+  usnprintf(g_stage_id, sizeof(g_stage_id), "%s", id);
+  usnprintf(g_stage_ver, sizeof(g_stage_ver), "%s", ver);
+  usnprintf(g_stage_phase, sizeof(g_stage_phase), "fetching");
   g_stage_code[0] = g_stage_note[0] = '\0';
   g_stage_started = time(NULL);
   g_stage_said = 0;
   if (mkdir(STAGE_DIR, 0700) != 0) {
-    snprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
-    snprintf(g_stage_code, sizeof(g_stage_code), "dir");
-    snprintf(g_stage_note, sizeof(g_stage_note), "could not make %s", STAGE_DIR);
+    usnprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
+    usnprintf(g_stage_code, sizeof(g_stage_code), "dir");
+    usnprintf(g_stage_note, sizeof(g_stage_note), "could not make %s", STAGE_DIR);
     return;
   }
   pid_t parent = getpid();
@@ -2498,9 +2490,9 @@ void updater_stage_start(const char *exe, const char *id, const char *ver, const
     _exit(1);
   }
   if (pid < 0) {
-    snprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
-    snprintf(g_stage_code, sizeof(g_stage_code), "fork");
-    snprintf(g_stage_note, sizeof(g_stage_note), "could not start the stage");
+    usnprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
+    usnprintf(g_stage_code, sizeof(g_stage_code), "fork");
+    usnprintf(g_stage_note, sizeof(g_stage_note), "could not start the stage");
     return;
   }
   (void)setpgid(pid, pid);
@@ -2537,9 +2529,9 @@ bool updater_stage_tick(char *id, size_t id_size, char *out, size_t out_size) {
         if (c1 && c2) {
           *c1 = *c2 = '\0';
           if (strcmp(g_stage_phase, line) != 0) changed = true;
-          snprintf(g_stage_phase, sizeof(g_stage_phase), "%.15s", line);
-          snprintf(g_stage_code, sizeof(g_stage_code), "%.15s", c1 + 1);
-          snprintf(g_stage_note, sizeof(g_stage_note), "%.191s", c2 + 1);
+          usnprintf(g_stage_phase, sizeof(g_stage_phase), "%.*s", uprec(line, 15), line);
+          usnprintf(g_stage_code, sizeof(g_stage_code), "%.*s", uprec(c1 + 1, 15), c1 + 1);
+          usnprintf(g_stage_note, sizeof(g_stage_note), "%.*s", uprec(c2 + 1, 191), c2 + 1);
         }
       }
       fclose(f);
@@ -2550,17 +2542,17 @@ bool updater_stage_tick(char *id, size_t id_size, char *out, size_t out_size) {
         g_stage_ready = true;
         g_stage_done = now;
       } else if (strcmp(g_stage_phase, "failed") != 0) {
-        snprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
-        snprintf(g_stage_code, sizeof(g_stage_code), "stopped");
-        snprintf(g_stage_note, sizeof(g_stage_note), "the stage stopped before it finished");
+        usnprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
+        usnprintf(g_stage_code, sizeof(g_stage_code), "stopped");
+        usnprintf(g_stage_note, sizeof(g_stage_note), "the stage stopped before it finished");
       }
       changed = true;
     } else if (now - g_stage_started > UPGRADE_BUILD_SECS) {
       stage_stop(g_stage_pid);
       g_stage_pid = 0;
-      snprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
-      snprintf(g_stage_code, sizeof(g_stage_code), "limit");
-      snprintf(g_stage_note, sizeof(g_stage_note), "the stage ran past its limit");
+      usnprintf(g_stage_phase, sizeof(g_stage_phase), "failed");
+      usnprintf(g_stage_code, sizeof(g_stage_code), "limit");
+      usnprintf(g_stage_note, sizeof(g_stage_note), "the stage ran past its limit");
       changed = true;
     }
   }
@@ -2575,8 +2567,8 @@ bool updater_stage_tick(char *id, size_t id_size, char *out, size_t out_size) {
     if (g_stage_said) return false;
   }
   g_stage_said = now;
-  snprintf(id, id_size, "%s", g_stage_id);
-  snprintf(out, out_size, "%s|%s|%s", g_stage_phase, g_stage_code, g_stage_note);
+  usnprintf(id, id_size, "%s", g_stage_id);
+  usnprintf(out, out_size, "%s|%s|%s", g_stage_phase, g_stage_code, g_stage_note);
   return true;
 }
 
@@ -2791,7 +2783,7 @@ bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
   char archive[256] = "";
   bool staged = stage_ready_for(upgrade_id, target_ver);
   if (staged) {
-    snprintf(row.kind, sizeof(row.kind), "staged");
+    usnprintf(row.kind, sizeof(row.kind), "staged");
     log_message(L_INFO, state, "[UPGRADE] Using the build staged for %s\n", target_ver);
   } else {
   updater_stage_clear();
@@ -2860,7 +2852,7 @@ bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
       break;
     }
     remove(archive);
-    snprintf(last_err, sizeof(last_err), "the %s build: %s", row_label(&row), no);
+    usnprintf(last_err, sizeof(last_err), "the %s build: %s", row_label(&row), no);
     if (ci + 1 < nc)
       log_message(L_INFO, state, "[UPGRADE] %s; trying the %s build\n", last_err,
                   row_label(&cands[ci + 1]));
@@ -2890,9 +2882,9 @@ bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
   }
   char prev_cfg[PATH_MAX];
   char prev_exe[PATH_MAX + 8];
-  if (snprintf(prev_cfg, sizeof(prev_cfg), "%s%s", CONFIG_FILE,
+  if (usnprintf(prev_cfg, sizeof(prev_cfg), "%s%s", CONFIG_FILE,
                UPGRADE_PREV_SUFFIX) >= (int)sizeof(prev_cfg) ||
-      snprintf(prev_exe, sizeof(prev_exe), "%s%s", state->executable_path,
+      usnprintf(prev_exe, sizeof(prev_exe), "%s%s", state->executable_path,
                UPGRADE_PREV_SUFFIX) >= (int)sizeof(prev_exe)) {
     remove(archive);
     *err = "path too long for rollback snapshot";
@@ -2904,7 +2896,7 @@ bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
     return false;
   }
   char prev_tmp[PATH_MAX + 16];
-  snprintf(prev_tmp, sizeof(prev_tmp), "%s.tmp", prev_exe);
+  usnprintf(prev_tmp, sizeof(prev_tmp), "%s.tmp", prev_exe);
   if (!copy_file(state->executable_path, prev_tmp, 0700) ||
       rename(prev_tmp, prev_exe) != 0) {
     remove(prev_tmp);
@@ -2922,7 +2914,7 @@ bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
     if (c->status != C_IN || !c->i_am_opped) continue;
     size_t ol = strlen(ops);
     if (ol + strlen(c->name) + 2 >= sizeof(ops)) break;
-    snprintf(ops + ol, sizeof(ops) - ol, "%s%s", ol ? " " : "", c->name);
+    usnprintf(ops + ol, sizeof(ops) - ol, "%s%s", ol ? " " : "", c->name);
   }
   if (!upgrade_marker_write(upgrade_id, target_ver, want_variant, ops) ||
       !write_hub_upgrade_script(state, row.kind, archive, true) ||
@@ -2982,7 +2974,7 @@ bool updater_hub_prepare_check(bot_state_t *state, const char *target_ver,
                                const char *variant, const char *min_from,
                                char *reason, size_t reason_size) {
   (void)state; (void)target_ver; (void)variant; (void)min_from;
-  snprintf(reason, reason_size, "bot compiled without curl support");
+  usnprintf(reason, reason_size, "bot compiled without curl support");
   return false;
 }
 

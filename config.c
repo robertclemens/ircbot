@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "bot.h"
+#include "utf8_cut.h"
 
 /* Split s on '|' into at most max fields (pointers + lengths into s, no
  * copies).  Returns the field count; a trailing '|' yields an empty field. */
@@ -79,7 +80,7 @@ bool config_parse_user_line(const char *data, user_line_t *out) {
 
 /* Serialize one user record as a full "a|...\n" / "o|...\n" line. */
 int config_format_user_line(const user_record_t *u, char *buf, size_t len) {
-  return snprintf(buf, len, "%c|%s|%s|%s|%s|%lld|%lld|\n", u->type, u->uuid,
+  return usnprintf(buf, len, "%c|%s|%s|%s|%s|%lld|%lld|\n", u->type, u->uuid,
                   u->name, u->has_pubkey ? u->pubkey_b64 : "",
                   u->is_active ? "add" : "del", (long long)u->last_seen,
                   (long long)u->timestamp);
@@ -109,7 +110,7 @@ bool config_parse_bot_line(const char *data, trusted_bot_t *out) {
 /* Serialize one trusted bot as a full "b|...\n" line (new format). */
 int config_format_bot_line(const trusted_bot_t *tb, char *buf, size_t len) {
   char *pb = tb->has_pub ? base64_encode(tb->pub, HUB_KEY_RAW_LEN) : NULL;
-  int n = snprintf(buf, len, "b|%s|%s|%s|%lld\n", field_esc_tmp(tb->mask), tb->uuid,
+  int n = usnprintf(buf, len, "b|%s|%s|%s|%lld\n", field_esc_tmp(tb->mask), tb->uuid,
                    pb ? pb : "", (long long)tb->ts);
   free(pb);
   return n;
@@ -121,7 +122,7 @@ static void gen_uuid_v4(char out[37]) {
     handle_fatal_error("RAND_bytes failed generating a UUID");
   r[6] = (unsigned char)((r[6] & 0x0f) | 0x40);
   r[8] = (unsigned char)((r[8] & 0x3f) | 0x80);
-  snprintf(out, 37,
+  usnprintf(out, 37,
            "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
            r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10],
            r[11], r[12], r[13], r[14], r[15]);
@@ -287,7 +288,7 @@ bool config_load(bot_state_t *state, const char *password,
       switch (type) {
       case 'n': { // Nickname (bot-specific): decoded before it is cut to MAX_NICK
         char raw[3 * MAX_NICK];
-        snprintf(raw, sizeof(raw), "%s", data);
+        usnprintf(raw, sizeof(raw), "%s", data);
         field_unescape_inplace(raw);
         size_t nl = strnlen(raw, MAX_NICK - 1); /* a longer one is cut, as before */
         memcpy(state->target_nick, raw, nl);
@@ -320,11 +321,11 @@ bool config_load(bot_state_t *state, const char *password,
 
         // Parse: channel|key|add/del|timestamp
         int parsed =
-            sscanf(data, "%64[^|]|%30[^|]|%15[^|]|%lld", chan, chan_key, op, &ts_ll);
+            usscanf(data, "%64[^|]|%30[^|]|%15[^|]|%lld", chan, chan_key, op, &ts_ll);
 
         // Fallback for empty key: channel||add/del|timestamp
         if (parsed < 3) {
-          parsed = sscanf(data, "%64[^|]||%15[^|]|%lld", chan, op, &ts_ll);
+          parsed = usscanf(data, "%64[^|]||%15[^|]|%lld", chan, op, &ts_ll);
           chan_key[0] = '\0';
         }
         ts = (time_t)ts_ll;
@@ -345,7 +346,7 @@ bool config_load(bot_state_t *state, const char *password,
             /* timestamp 0 = a C| line got here first (held unmanaged) */
             if (c->timestamp == 0 ||
                 lww_accepts(eff_ts, is_add, c->timestamp, c->is_managed)) {
-              snprintf(c->ckey, MAX_KEY, "%s", chan_key);
+              usnprintf(c->ckey, MAX_KEY, "%s", chan_key);
               c->is_managed = is_add;
               c->timestamp = eff_ts;
               if (!c->is_managed) {
@@ -356,7 +357,7 @@ bool config_load(bot_state_t *state, const char *password,
             }
           } else if ((c = channel_add(state, chan)) != NULL) {
             if (strlen(chan_key) > 0) {
-              snprintf(c->ckey, MAX_KEY, "%s", chan_key);
+              usnprintf(c->ckey, MAX_KEY, "%s", chan_key);
             }
             c->is_managed = is_add;
             c->timestamp = eff_ts;
@@ -439,15 +440,15 @@ bool config_load(bot_state_t *state, const char *password,
       }
 
       case 'u': // User/ident (bot-specific)
-        snprintf(state->user, sizeof(state->user), "%s", data);
+        usnprintf(state->user, sizeof(state->user), "%s", data);
         break;
 
       case 'g': // Gecos (bot-specific)
-        snprintf(state->gecos, sizeof(state->gecos), "%s", data);
+        usnprintf(state->gecos, sizeof(state->gecos), "%s", data);
         break;
 
       case 'v': // Vhost (bot-specific)
-        snprintf(state->vhost, sizeof(state->vhost), "%s", data);
+        usnprintf(state->vhost, sizeof(state->vhost), "%s", data);
         break;
 
       case 'h': /* Hub entry (bot-specific): h|<host:port>[|<pubkey_b64>]
@@ -482,7 +483,7 @@ bool config_load(bot_state_t *state, const char *password,
             }
             if (dec) { secure_wipe(dec, (size_t)(dl > 0 ? dl : 0)); free(dec); }
           } else {
-            snprintf(he->addr, sizeof(he->addr), "%s", data);
+            usnprintf(he->addr, sizeof(he->addr), "%s", data);
           }
           state->hub_count++;
         } else {
@@ -497,7 +498,7 @@ bool config_load(bot_state_t *state, const char *password,
         int dec_len = 0;
         unsigned char *dec = base64_decode(data, &dec_len);
         if (dec && dec_len == 64) {
-          snprintf(state->hub_key, sizeof(state->hub_key), "%s", data);
+          usnprintf(state->hub_key, sizeof(state->hub_key), "%s", data);
           memcpy(state->hub_key_raw, dec, 64);
         } else {
           log_message(L_INFO, state,
@@ -514,7 +515,7 @@ bool config_load(bot_state_t *state, const char *password,
       case 'W': { /* W|<hex>|<P|S>|<ts>: the network id (2.5.5) */
         char hex[NETID_HEX_LEN + 2] = "", flag[4] = "";
         long long ts = 0;
-        if (sscanf(data, "%33[^|]|%3[^|]|%lld", hex, flag, &ts) == 3 &&
+        if (usscanf(data, "%33[^|]|%3[^|]|%lld", hex, flag, &ts) == 3 &&
             netid_valid(hex) && (flag[0] == 'P' || flag[0] == 'S') && !flag[1]) {
           /* netid_valid: exactly NETID_HEX_LEN hex (gcc 8 sees hex[34]) */
           memcpy(state->net_id, hex, NETID_HEX_LEN);
@@ -525,7 +526,7 @@ bool config_load(bot_state_t *state, const char *password,
       } break;
 
       case 'i': // Bot UUID (bot-specific)
-        snprintf(state->bot_uuid, sizeof(state->bot_uuid), "%s", data);
+        usnprintf(state->bot_uuid, sizeof(state->bot_uuid), "%s", data);
         break;
 
       case 'D': /* D|1: user/mask changes made while the hub was unreachable
@@ -558,8 +559,8 @@ bool config_load(bot_state_t *state, const char *password,
         long long ts = 0;
         /* "O||<ts>" is a persisted clear; %[^|] cannot match an empty field. */
         bool ok = (data[0] == '|')
-                      ? (sscanf(data + 1, "%lld", &ts) == 1)
-                      : (sscanf(data, "%32[^|]|%lld", flags, &ts) >= 1);
+                      ? (usscanf(data + 1, "%lld", &ts) == 1)
+                      : (usscanf(data, "%32[^|]|%lld", flags, &ts) >= 1);
         if (ok) {
           /* Sanitize: keep only [a-zA-Z0-9] */
           int w = 0;
@@ -593,7 +594,7 @@ bool config_load(bot_state_t *state, const char *password,
     if (crypto_generate_combined_keypair(priv, pub) &&
         (pb = base64_encode(priv, HUB_KEY_RAW_LEN)) != NULL &&
         strlen(pb) < sizeof(state->hub_key)) {
-      snprintf(state->hub_key, sizeof(state->hub_key), "%s", pb);
+      usnprintf(state->hub_key, sizeof(state->hub_key), "%s", pb);
       memcpy(state->hub_key_raw, priv, HUB_KEY_RAW_LEN);
       identity_minted = true;
     }
@@ -687,7 +688,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
 
 #define CFG_WRITE(...)                                          \
   do {                                                          \
-    written = snprintf(plaintext_overrides + offset,            \
+    written = usnprintf(plaintext_overrides + offset,            \
                        (size_t)remaining, __VA_ARGS__);         \
     if (written > 0 && written < remaining) {                   \
       offset += written; remaining -= written;                  \
@@ -895,7 +896,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
   ciphertext_len += len;
 
   char temp_file[256];
-  snprintf(temp_file, sizeof(temp_file), "%s.tmp", CONFIG_FILE);
+  usnprintf(temp_file, sizeof(temp_file), "%s.tmp", CONFIG_FILE);
 
   int tmp_fd = open(temp_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   FILE *out_file = (tmp_fd >= 0) ? fdopen(tmp_fd, "wb") : NULL;
@@ -930,6 +931,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
     remove(temp_file);
     return;
   }
+  (void)fsync_parent(CONFIG_FILE);
   g_config_saves++;
 }
 
