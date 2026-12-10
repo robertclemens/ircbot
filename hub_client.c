@@ -517,7 +517,9 @@ void hub_client_sync_hostmask(bot_state_t *state) {
  * the stale one its old hub still gossips.  Persisted so a restart (also a new
  * link) keeps climbing and never loses to a sighting that predates it. */
 static uint64_t hub_client_link_ord_read(bot_state_t *state) {
-  FILE *f = fopen(LINK_ORD_FILE, "r");
+  const char *path = LINK_ORD_FILE;
+  FILE *f = fopen(path, "r");
+  if (!f && errno == ENOENT) f = fopen(path = LINK_ORD_FILE_OLD, "r"); /* pre-2.5.6 name */
   if (!f) return 0;
   char buf[32] = "";
   bool got = fgets(buf, sizeof(buf), f) != NULL;
@@ -529,8 +531,7 @@ static uint64_t hub_client_link_ord_read(bot_state_t *state) {
   if (!got || errno || !end || *end || end == buf) {
     /* Restarting from 1 loses moved-bot ordering until it climbs past the
      * old value; the hubs' clocks decide meanwhile. */
-    log_message(L_INFO, state, "[HUB] %s unreadable: link-order counter restarts\n",
-                LINK_ORD_FILE);
+    log_message(L_INFO, state, "[HUB] %s unreadable: link-order counter restarts\n", path);
     return 0;
   }
   return (uint64_t)v;
@@ -552,7 +553,10 @@ static void hub_client_link_ord_bump(bot_state_t *state) {
     ok = close(fd) == 0 && ok;
   }
   if (ok) ok = rename(tmp, LINK_ORD_FILE) == 0;
-  if (ok) (void)fsync_parent(LINK_ORD_FILE);
+  if (ok) {
+    (void)fsync_parent(LINK_ORD_FILE);
+    (void)remove(LINK_ORD_FILE_OLD); /* carried over: the old name goes */
+  }
   if (!ok) {
     /* The worst case is a restart that reuses a value, which the clock
      * fallback then settles. */

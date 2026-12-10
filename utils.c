@@ -354,7 +354,7 @@ static const char *const FAILBACK_BODY[] = {
   "    n=$((n + 1))\n",
   "    cron_read \"$T.cur\" || break\n",
   "    if [ \"$1\" = remove ] && ! grep -qF \"$2\" \"$T.cur\"; then rc=0; break; fi\n",
-  "    if [ \"$1\" = add ] && grep -qF \"$2\" \"$T.cur\"; then rc=0; break; fi\n",
+  "    if [ \"$1\" = add ] && grep -qxF \"$3\" \"$T.cur\"; then rc=0; break; fi\n",
   "    cron_sweep \"$T.cur\" \"$T.swept\"\n",
   "    grep -vF \"$2\" \"$T.swept\" >\"$T.rest\"\n",
   "    cp \"$T.rest\" \"$T.new\"\n",
@@ -393,8 +393,8 @@ static const char *const FAILBACK_BODY[] = {
   "    \"$D\" \"$SELF\" \"$D\" \"$SELF\" \"$FAILTAG\"\n",
   "}\n",
   "prod_line() {\n",
-  "  printf \"*/5 * * * * touch '%s/.cron.seen'; [ -x '%s' ] && '%s' >/dev/null 2>&1 %s\\n\" \\\n",
-  "    \"$D\" \"$EXE\" \"$EXE\" \"$PRODTAG\"\n",
+  "  printf \"*/5 * * * * [ -x '%s' ] && IRC_CRON=1 '%s' >/dev/null 2>&1 %s\\n\" \\\n",
+  "    \"$EXE\" \"$EXE\" \"$PRODTAG\"\n",
   "}\n",
   "# What this instance's production line is: 0 ours, 10 a hand-written line runs\n",
   "# this binary, 11 none, 3 no crontab tool, 1 it cannot be read.\n",
@@ -410,6 +410,19 @@ static const char *const FAILBACK_BODY[] = {
   "  return \"$rc\"\n",
   "}\n",
   "safe_path() { case \"$D\" in *[!A-Za-z0-9._/-]*) return 1 ;; esac; }\n",
+  "# 2.5.6: a tagged line in an older form (it touched .cron.seen) is rewritten;\n",
+  "# the copy cron starts now stamps the pid file instead (IRC_CRON=1).\n",
+  "cron_fresh() {\n",
+  "  safe_path || return 0\n",
+  "  T=\".upgrade.cron.$$\"\n",
+  "  if cron_read \"$T.ln\" && ! grep -qxF \"$(prod_line)\" \"$T.ln\"; then\n",
+  "    rm -f \"$T\".*\n",
+  "    [ -f \"$PIDF\" ] && touch \"$PIDF\"\n",
+  "    rm -f .cron.seen\n",
+  "    cron_edit add \"$PRODTAG\" \"$(prod_line)\"\n",
+  "  fi\n",
+  "  rm -f \"$T\".*\n",
+  "}\n",
   "\n",
   "# keep = leave the state file, for the build that has to report it\n",
   "finish() {\n",
@@ -493,13 +506,16 @@ static const char *const FAILBACK_BODY[] = {
   "  # A loop names its upgrade: a loop that outlived it stops here, touching nothing.\n",
   "  tick) [ -n \"${2:-}\" ] && [ \"$2\" != \"$ID\" ] && exit 1\n",
   "    take_lock \"$LOCK\" 2 || exit 0; tick ;;\n",
-  "  cron-status) orphan_or_busy; cron_status; rc=$?; rm -f \"$SELF\"; exit \"$rc\" ;;\n",
+  "  cron-status) orphan_or_busy; cron_status; rc=$?\n",
+  "    [ \"$rc\" = 0 ] && { cron_fresh; cron_status; rc=$?; }\n",
+  "    rm -f \"$SELF\"; exit \"$rc\" ;;\n",
   "  cron-on)\n",
   "    orphan_or_busy\n",
   "    cron_status; rc=$?\n",
+  "    [ \"$rc\" = 0 ] && { cron_fresh; cron_status; rc=$?; }\n",
   "    if [ \"$rc\" = 11 ]; then\n",
   "      if safe_path; then\n",
-  "        touch .cron.seen\n",
+  "        [ -f \"$PIDF\" ] && touch \"$PIDF\"  # the stamp starts now\n",
   "        cron_edit add \"$PRODTAG\" \"$(prod_line)\" && cron_status; rc=$?\n",
   "      else\n",
   "        rc=4\n",
@@ -510,7 +526,7 @@ static const char *const FAILBACK_BODY[] = {
   "    orphan_or_busy\n",
   "    rc=0\n",
   "    cron_edit remove \"$PRODTAG\" || rc=$?\n",
-  "    if [ \"$rc\" = 0 ]; then rm -f .cron.seen; cron_status; rc=$?; fi\n",
+  "    if [ \"$rc\" = 0 ]; then cron_status; rc=$?; fi\n",
   "    rm -f \"$SELF\"; exit \"$rc\" ;;\n",
   "  cron-drop)\n",
   "    rc=0\n",
@@ -519,7 +535,7 @@ static const char *const FAILBACK_BODY[] = {
   "    if [ \"$rc\" = 0 ]; then\n",
   "      cron_status; [ $? = 10 ] && rc=10\n",
   "    fi\n",
-  "    rm -f \"$SELF\" .cron.seen; exit \"$rc\" ;;\n",
+  "    rm -f \"$SELF\"; exit \"$rc\" ;;\n",
   "esac\n",
   "exit 0\n"
 };
@@ -783,11 +799,13 @@ bool updater_cron_tick(const char *exe) {
       g_cron_next = now + CRON_CHECK_SECS;
     }
   }
-  /* The line stamps .cron.seen each time it runs: no stamp, no cron daemon. */
+  /* Each run of the line (IRC_CRON=1) stamps the pid file: the copy cron
+   * starts finds it locked and sets its mtime before it exits, and a start
+   * by cron writes it afresh.  No stamp for CRON_SILENT_SECS: no cron daemon. */
   if (g_cron_ours && now - g_cron_stat >= 60) {
     struct stat cs;
     g_cron_stat = now;
-    bool quiet = stat(".cron.seen", &cs) != 0 || now - cs.st_mtime > CRON_SILENT_SECS;
+    bool quiet = stat(PID_FILE, &cs) != 0 || now - cs.st_mtime > CRON_SILENT_SECS;
     usnprintf(g_cron_status, sizeof(g_cron_status), "%s", quiet ? "silent" : "yes");
   }
   return strcmp(before, g_cron_status) != 0;
@@ -2607,6 +2625,68 @@ void updater_stage_boot_clean(void) {
   closedir(d);
 }
 
+/* ---- Upgrade tidy (2.5.6, irchub hub_update_tidy_tick) -----------------
+ * <exe>.prev and .ircbot.cnf.prev (abort / failback) and any set-aside stage
+ * go UPGRADE_TIDY_SECS after the newest of them, once no upgrade runs here.
+ * The files' own times are the clock. */
+static time_t tidy_newest(const char *exe, char *prev_exe, size_t pe, char *prev_cfg, size_t pc) {
+  time_t t = 0;
+  struct stat sb;
+  usnprintf(prev_exe, pe, "%s%s", exe ? exe : "", UPGRADE_PREV_SUFFIX);
+  usnprintf(prev_cfg, pc, "%s%s", CONFIG_FILE, UPGRADE_PREV_SUFFIX);
+  if (exe && exe[0] && lstat(prev_exe, &sb) == 0 && sb.st_mtime > t) t = sb.st_mtime;
+  if (lstat(prev_cfg, &sb) == 0 && sb.st_mtime > t) t = sb.st_mtime;
+  /* the build a failback took out (the script's mv "$EXE" "$EXE.failed") */
+  char failed[PATH_MAX + 8];
+  usnprintf(failed, sizeof(failed), "%s.failed", exe ? exe : "");
+  if (exe && exe[0] && lstat(failed, &sb) == 0 && sb.st_mtime > t) t = sb.st_mtime;
+  DIR *d = opendir(".");
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+      if (strncmp(e->d_name, STAGE_ASIDE, sizeof(STAGE_ASIDE) - 1) == 0 &&
+          lstat(e->d_name, &sb) == 0 && sb.st_ctime > t) /* rename sets ctime */
+        t = sb.st_ctime;
+    closedir(d);
+  }
+  return t;
+}
+
+/* Once a minute from the main loop.  True when it removed something. */
+bool updater_tidy_tick(const bot_state_t *state, const char *exe) {
+  static time_t next = 0;
+  time_t now = time(NULL);
+  if (now < next) return false;
+  next = now + 60;
+  if (g_stage_pid > 0 || access(UPGRADE_MARKER_FILE, F_OK) == 0 || updater_install_in_progress())
+    return false;
+  char pe[PATH_MAX + 8], pc[PATH_MAX];
+  time_t t = tidy_newest(exe, pe, sizeof(pe), pc, sizeof(pc));
+  if (!t || now < t + UPGRADE_TIDY_SECS) return false;
+  bool had_exe = exe && exe[0] && access(pe, F_OK) == 0, had_cfg = access(pc, F_OK) == 0;
+  if (had_exe) remove(pe);
+  if (had_cfg) remove(pc);
+  char failed[PATH_MAX + 8];
+  usnprintf(failed, sizeof(failed), "%s.failed", exe ? exe : "");
+  bool had_failed = exe && exe[0] && remove(failed) == 0;
+  int stages = 0;
+  DIR *d = opendir(".");
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+      if (strncmp(e->d_name, STAGE_ASIDE, sizeof(STAGE_ASIDE) - 1) == 0) {
+        stage_rm_detached(e->d_name);
+        stages++;
+      }
+    closedir(d);
+  }
+  log_message(L_INFO, state, "[UPGRADE] Removed what the last upgrade kept for rollback "
+              "(previous build: %s, previous config: %s, failed build: %s, set-aside stages: %d) "
+              "after %d days\n", had_exe ? "yes" : "no", had_cfg ? "yes" : "no",
+              had_failed ? "yes" : "no", stages, UPGRADE_TIDY_SECS / 86400);
+  return true;
+}
+
 /* The staged build for this run, ready to swap in. */
 static bool stage_ready_for(const char *id, const char *ver) {
   return g_stage_ready && strcmp(g_stage_id, id) == 0 && strcmp(g_stage_ver, ver) == 0 &&
@@ -2988,6 +3068,10 @@ int updater_stage_main(const char *ver, const char *variant) {
   return 1;
 }
 void updater_stage_boot_clean(void) {}
+bool updater_tidy_tick(const bot_state_t *state, const char *exe) {
+  (void)state; (void)exe;
+  return false;
+}
 bool updater_stage_tick(char *id, size_t id_size, char *out, size_t out_size) {
   (void)id; (void)id_size; (void)out; (void)out_size;
   return false;

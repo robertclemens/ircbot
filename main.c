@@ -952,7 +952,10 @@ static int run_selftest(void) {
   OPENSSL_cleanse(st, sizeof(*st));
   free(st);
   if (!ok) {
-    printf("selftest: FAIL cannot load %s\n", CONFIG_FILE);
+    if (config_refusal()[0])
+      printf("selftest: FAIL %s\n", config_refusal());
+    else
+      printf("selftest: FAIL cannot load %s\n", CONFIG_FILE);
     return 1;
   }
   printf("selftest: OK ircbot %s %s\n", BOT_VERSION, updater_host_variant());
@@ -975,7 +978,10 @@ static int run_identity(char *password) {
   OPENSSL_cleanse(password, MAX_PASS);
   int rc = 1;
   if (!ok) {
-    fprintf(stderr, "Cannot load %s (wrong password?).\n", CONFIG_FILE);
+    if (config_refusal()[0])
+      fprintf(stderr, "Cannot load %s\n", config_refusal());
+    else
+      fprintf(stderr, "Cannot load %s (wrong password?).\n", CONFIG_FILE);
   } else if (!st->self_pub_set || !st->bot_uuid[0]) {
     fprintf(stderr, "%s has no identity key or uuid; re-run -setup.\n",
             CONFIG_FILE);
@@ -1119,6 +1125,10 @@ int main(int argc, char *argv[]) {
     return pass_exit(startup_password, 1);
   }
   if (flock(pid_fd, LOCK_EX | LOCK_NB) == -1) {
+    /* Started by the production cron line: stamp the running node's pid file,
+     * its proof that cron fires (updater_cron_tick). */
+    const char *cron_env = getenv("IRC_CRON");
+    if (cron_env && strcmp(cron_env, "1") == 0) (void)futimens(pid_fd, NULL);
     /* Read existing PID to report the conflict clearly */
     char existing[16] = "";
     if (read(pid_fd, existing, sizeof(existing) - 1) > 0) {
@@ -1170,6 +1180,7 @@ int main(int argc, char *argv[]) {
     hub_client_upgrade_report_tick(&state);
     if (updater_cron_tick(state.executable_path)) hub_client_send_presence(&state, true);
     updater_standalone_tick(&state);
+    updater_tidy_tick(&state, state.executable_path);
     hub_client_stage_tick(&state);
 
     /* Debounced config flush.  auth_mark_used() sets config_dirty whenever it

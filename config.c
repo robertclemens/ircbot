@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <stdarg.h>
 #include <fcntl.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -156,8 +157,170 @@ void config_key_forget(void) {
   secure_wipe(&g_cfg_key, sizeof(g_cfg_key));
 }
 
+/* The products a version line may name: this one and the other program's,
+ * whose config a renamed or copied file would be. */
+static bool cfg_product_known(const char *p) {
+  return strcmp(p, "ircbot") == 0 || strcmp(p, "irchub") == 0;
+}
+
+/* "N.N.N", digits only, at most CFG_VERSION_MAX bytes. */
+static bool cfg_version_valid(const char *v) {
+  size_t n = strlen(v);
+  int dots = 0;
+  bool digit = false;
+  if (n == 0 || n > CFG_VERSION_MAX) return false;
+  for (size_t i = 0; i < n; i++) {
+    if (v[i] >= '0' && v[i] <= '9') {
+      digit = true;
+    } else if (v[i] == '.' && digit) {
+      dots++;
+      digit = false;
+    } else {
+      return false;
+    }
+  }
+  return dots == 2 && digit;
+}
+
+/* The last refusal of config_version_check, one line: the file, the reason
+ * and both sides (binary and config, product + version).  -selftest's FAIL
+ * line and -id print it; empty after a load it did not refuse. */
+static char g_cfg_refusal[256];
+
+const char *config_refusal(void) { return g_cfg_refusal; }
+
+static void cfg_refusal_set(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void cfg_refusal_set(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(g_cfg_refusal, sizeof(g_cfg_refusal), fmt, ap);
+  va_end(ap);
+}
+
+/* The version line as the summary shows it: printable ASCII only, else
+ * "(unprintable)" (it is decrypted config text). */
+static void cfg_line_show(const char *p, size_t n, char *out, size_t cap) {
+  bool ok = n < cap;
+  for (size_t i = 0; ok && i < n; i++)
+    ok = (unsigned char)p[i] >= 0x20 && (unsigned char)p[i] < 0x7f;
+  if (ok) {
+    memcpy(out, p, n);
+    out[n] = '\0';
+  } else {
+    usnprintf(out, cap, "(unprintable)");
+  }
+}
+
+/* A refusal goes to the log, and on a start to stderr: the person who copied a
+ * binary in front of a config reads the terminal, not the log.  -selftest and
+ * -id (read-only) print the g_cfg_refusal line instead, first, so the
+ * updater's capture of the selftest output holds it. */
+static void cfg_version_refuse(const bot_state_t *state, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void cfg_version_refuse(const bot_state_t *state, const char *fmt, ...) {
+  char msg[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  log_message(L_INFO, state, "[CFG] %s\n", msg);
+  if (!g_config_readonly) fprintf(stderr, "[CFG] %s\n", msg);
+}
+
+/* The config version gate (plan §3): run on the decrypted plaintext before
+ * any line is parsed or migrated.  false = refuse; the caller wipes the
+ * plaintext and leaves the file alone. */
+static bool config_version_check(const bot_state_t *state, const char *filename,
+                                 const char *plain) {
+  g_cfg_refusal[0] = '\0';
+  size_t n = strcspn(plain, "\n");
+  if (n > 0 && plain[n - 1] == '\r') n--;
+  if (n < 3 || strncmp(plain, "cv|", 3) != 0) {
+    if (strstr(plain, "\ncv|")) {
+      cfg_version_refuse(state, "%s: its version line is not the first line; "
+                         "refusing to load it", filename);
+      cfg_refusal_set("%s: version line is not the first line: binary %s %s",
+                      filename, CFG_PRODUCT, BOT_VERSION);
+      return false;
+    }
+    if (updater_version_cmp(CFG_READ_FLOOR, CFG_VERSION_LINE_SINCE) >= 0) {
+      cfg_version_refuse(state, "%s was written before %s; this build (ircbot %s) "
+                         "reads configs from %s on: run %s first, then this build",
+                         filename, CFG_VERSION_LINE_SINCE, BOT_VERSION,
+                         CFG_READ_FLOOR, CFG_READ_FLOOR);
+      cfg_refusal_set("%s: no version line (written before %s): binary %s %s "
+                      "reads configs from %s", filename, CFG_VERSION_LINE_SINCE,
+                      CFG_PRODUCT, BOT_VERSION, CFG_READ_FLOOR);
+      return false;
+    }
+    log_message(L_INFO, state, "[CFG] %s has no version line (written before "
+                "%s): read as before; the next write adds it.\n", filename,
+                CFG_VERSION_LINE_SINCE);
+    return true;
+  }
+  char line[3 + CFG_PRODUCT_MAX + 1 + 2 * CFG_VERSION_MAX + 2];
+  char shown[sizeof(line)];
+  cfg_line_show(plain, n, shown, sizeof(shown));
+  if (n >= sizeof(line)) {
+    cfg_version_refuse(state, "%s: malformed version line; refusing to load it",
+                       filename);
+    cfg_refusal_set("%s: malformed version line: binary %s %s, config %s", filename,
+                    CFG_PRODUCT, BOT_VERSION, shown);
+    return false;
+  }
+  memcpy(line, plain, n);
+  line[n] = '\0';
+  /* cv|<product>|<writer>|<min_reader>: the product first, so a config of
+   * the other program is refused before its versions mean anything here */
+  char *product = line + 3;
+  char *writer = strchr(product, '|');
+  if (writer) *writer++ = '\0';
+  char *reader = writer ? strchr(writer, '|') : NULL;
+  if (reader) *reader++ = '\0';
+  if (!reader || !cfg_product_known(product) || !cfg_version_valid(writer) ||
+      !cfg_version_valid(reader)) {
+    cfg_version_refuse(state, "%s: malformed version line; refusing to load it",
+                       filename);
+    cfg_refusal_set("%s: malformed version line: binary %s %s, config %s", filename,
+                    CFG_PRODUCT, BOT_VERSION, shown);
+    return false;
+  }
+  if (strcmp(product, CFG_PRODUCT) != 0) {
+    cfg_version_refuse(state, "%s is an %s config, not an %s one (a renamed or "
+                       "copied file?); refusing to load it", filename, product,
+                       CFG_PRODUCT);
+    cfg_refusal_set("%s: product mismatch: binary %s %s, config %s %s (min reader "
+                    "%s)", filename, CFG_PRODUCT, BOT_VERSION, product, writer, reader);
+    return false;
+  }
+  if (updater_version_cmp(writer, CFG_READ_FLOOR) < 0) {
+    cfg_version_refuse(state, "%s was written by ircbot %s; this build (%s) reads "
+                       "configs written by %s or newer: run %s first (a hub's "
+                       "upgrade start takes the steps), then this build",
+                       filename, writer, BOT_VERSION, CFG_READ_FLOOR, CFG_READ_FLOOR);
+    cfg_refusal_set("%s: config too old: binary %s %s reads configs from %s, "
+                    "config %s %s (min reader %s)", filename, CFG_PRODUCT, BOT_VERSION,
+                    CFG_READ_FLOOR, product, writer, reader);
+    return false;
+  }
+  if (updater_version_cmp(reader, BOT_VERSION) > 0) {
+    cfg_version_refuse(state, "%s was written by ircbot %s and needs ircbot %s or "
+                       "newer; this build is %s", filename, writer, reader,
+                       BOT_VERSION);
+    cfg_refusal_set("%s: binary too old: binary %s %s, config %s %s needs %s or "
+                    "newer", filename, CFG_PRODUCT, BOT_VERSION, product, writer, reader);
+    return false;
+  }
+  if (updater_version_cmp(writer, BOT_VERSION) > 0)
+    log_message(L_INFO, state, "[CFG] %s was written by the newer ircbot %s: "
+                "lines this build does not know go at its next write.\n",
+                filename, writer);
+  return true;
+}
+
 bool config_load(bot_state_t *state, const char *password,
                  const char *filename) {
+  g_cfg_refusal[0] = '\0';
   struct stat cfg_st;
   if (stat(filename, &cfg_st) == 0 && (cfg_st.st_mode & 0177) != 0)
     log_message(L_INFO, state,
@@ -249,6 +412,12 @@ bool config_load(bot_state_t *state, const char *password,
   if (final_rc > 0) {
     plaintext_len += len;
     plaintext[plaintext_len] = '\0';
+    if (!config_version_check(state, filename, (const char *)plaintext)) {
+      secure_wipe(plaintext, (size_t)plaintext_len);
+      free(plaintext);
+      config_key_forget();
+      return false;
+    }
 
     // NEW: Pipe-delimited parser
     char *saveptr1;
@@ -697,6 +866,8 @@ static void config_write_file(const bot_state_t *state, const char *password) {
     }                                                           \
   } while (0)
 
+  /* first, always: config_version_check reads line one */
+  CFG_WRITE("cv|%s|%s|%s\n", CFG_PRODUCT, BOT_VERSION, CFG_MIN_READER);
   CFG_WRITE("n|%s\n", field_esc_tmp(state->target_nick));
 
   for (int i = 0; i < state->local_server_count; i++)

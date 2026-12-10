@@ -62,7 +62,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * the bot links to a hub, reported in CMD_BOT_PRESENCE.  When a bot moves
  * hubs, the hub mesh orders the two sightings by this counter, not by comparing
  * the hubs' wall clocks; a bot too old to send it falls back to those clocks. */
-#define LINK_ORD_FILE ".ircbot.linkord"
+#define LINK_ORD_FILE ".ircbot.epoch"
+/* 2.5.6: the counter's file was .ircbot.linkord; read once when the new one is
+ * missing, removed after the first write of LINK_ORD_FILE. */
+#define LINK_ORD_FILE_OLD ".ircbot.linkord"
 /* Hand-off note written just before a hub-driven upgrade execs the new
  * binary: the restarted process has no memory of the run that replaced it,
  * so it reads the upgrade id from here and answers CMD_UPGRADE_RESULT. */
@@ -70,6 +73,11 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 /* Retained previous binary/config, kept (not deleted) after a hub-driven
  * upgrade so CMD_UPGRADE_ABORT can put the node back. */
 #define UPGRADE_PREV_SUFFIX ".prev"
+/* How long an upgrade's leftovers stay (<exe>.prev, .ircbot.cnf.prev — what
+ * an abort and the failback restore — and any .upgrade.stage.old.*): from the
+ * newest of them, then updater_tidy_tick removes them once no upgrade runs
+ * here (irchub HUB_UPGRADE_TIDY_SECS, same rule). */
+#define UPGRADE_TIDY_SECS (7 * 86400)
 /* How long a CMD_UPGRADE_PREPARE stays commitable.  A hub that stalls
  * mid-roll has to ask again rather than commit against a stale plan. */
 #define UPGRADE_PREPARE_TTL 900
@@ -124,6 +132,22 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * hub (MESH_MIN_VERSION 2.5.5), and below 2.5.0 cannot read this config or
  * pass file (PBKDF2 600k since 2.5.0). */
 #define UPGRADE_TARGET_MIN "2.5.5"
+/* Config version line (irchub/docs/plans/2026-12-06_config_version_plan.md):
+ * every config starts "cv|<product>|<writer>|<min_reader>" and config_load checks it
+ * before any line is parsed.  CFG_READ_FLOOR is the oldest writer this build
+ * reads: the newest MIN_FROM floor below BOT_VERSION, raised with every legacy
+ * removal.  CFG_MIN_READER goes into every config this build writes and never
+ * exceeds CFG_READ_FLOOR, so a build an upgrade fails back to reads it.
+ * CFG_VERSION_LINE_SINCE: the first version that writes the line; a config
+ * without one predates it and is refused once the floor reaches it. */
+#define CFG_READ_FLOOR "2.5.5"
+#define CFG_MIN_READER "2.5.5"
+#define CFG_VERSION_LINE_SINCE "2.5.6"
+#define CFG_VERSION_MAX 15  /* "NNNNN.NNNNN.NNN" */
+/* The line's first field: a config of the other program (renamed or copied)
+ * is refused before anything in it is read or written. */
+#define CFG_PRODUCT "ircbot"
+#define CFG_PRODUCT_MAX 6
 /* Marker ops line capacity: channel names, space-separated. */
 #define UPGRADE_OPS_MAX 1024
 #define SALT_SIZE 16          // Modern standard: 128-bit entropy (matches hub)
@@ -1759,6 +1783,10 @@ void daemonize(void);
 void change_proc_name(int argc, char *argv[]);
 void handle_signal(int signum);
 void config_read(bot_state_t *state, const char *filename);
+/* The last version-line refusal, one line naming the file, the reason and the
+ * binary's and the config's product + version; "" if the load was not
+ * refused by it (-selftest / -id print it). */
+const char *config_refusal(void);
 bool config_load(bot_state_t *state, const char *password,
                  const char *filename);
 void config_write(bot_state_t *state, const char *password);
@@ -2102,6 +2130,7 @@ bool updater_install_in_progress(void);
 void updater_stage_start(const char *exe, const char *id, const char *ver, const char *variant);
 void updater_stage_clear(void);
 void updater_stage_boot_clean(void);
+bool updater_tidy_tick(const bot_state_t *state, const char *exe);
 void updater_stage_unsaid(void);
 int updater_stage_main(const char *ver, const char *variant);
 void hub_client_stage_tick(bot_state_t *state);
