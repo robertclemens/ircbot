@@ -22,6 +22,23 @@
 
 static hub_auth_state_t auth_state = HUB_AUTH_NONE;
 
+/* 2.5.7 (HC-1): this dial's handshake.  g_auth_nonce is the bot's fresh
+ * nonce, sent after the uuid and covered by both signatures and the session
+ * KDF; wiped once the key is derived and the answer signed, and on every
+ * teardown.  g_auth_v2: this dial sent the v2 (68-byte) frame.
+ * g_auth_answered: the hub sent a frame on it; g_auth_closed: the hub closed
+ * it first (a 2.5.6 hub drops the v2 frame that way, or a hub refused the
+ * answer we signed on an earlier read).  An answer signed in the same read
+ * that brought the close was never seen by the hub: a plain disconnect. */
+static unsigned char g_auth_nonce[BOT_AUTH_NONCE_LEN];
+static bool g_auth_v2;
+static bool g_auth_answered;
+static bool g_auth_closed;
+
+static void hub_auth_nonce_wipe(void) {
+  secure_wipe(g_auth_nonce, sizeof(g_auth_nonce));
+}
+
 /* Review 15b: the hub link is read without blocking into g_hub_rx, and
  * every whole frame in it is handled.  The blocking reads waited for a whole
  * frame, so a hub (or anything on the path) that stopped mid-frame froze the
@@ -224,6 +241,205 @@ bool bot_self_pub_refresh(bot_state_t *state) {
   return state->self_pub_set;
 }
 
+/* ---- 2.5.7 rekey confirmation (review 2026-12-13 CM-4) ------------------
+ * A rekey on a 2.5.7 hub link keeps the new key pending (kn|) until the
+ * hub's CMD_REKEY_ACK says it stores its public half; only then does the bot
+ * sign with it.  A link lost before the answer is settled at the next login:
+ * the current key first; if a hub refuses it, the pending key once (the hub
+ * took it and the answer was lost); if a hub takes the current key, the
+ * pending one is pushed again (REKEY_PUSH_MAX in all), then withdrawn by
+ * pushing the current key back.  Both keys are this bot's own; a hub accepts
+ * only the one it stores. */
+
+/* rekey_pub = base64 of the pending key's public half. */
+bool hub_client_rekey_pub_set(bot_state_t *state) {
+  unsigned char pub[HUB_KEY_RAW_LEN];
+  state->rekey_pub[0] = '\0';
+  if (!crypto_combined_pub_from_priv(state->hub_key_pending_raw, pub)) return false;
+  char *b64 = base64_encode(pub, HUB_KEY_RAW_LEN);
+  secure_wipe(pub, sizeof(pub));
+  if (!b64) return false;
+  bool ok = strlen(b64) < sizeof(state->rekey_pub);
+  if (ok) usnprintf(state->rekey_pub, sizeof(state->rekey_pub), "%s", b64);
+  free(b64);
+  return ok;
+}
+
+void hub_client_rekey_clear(bot_state_t *state) {
+  secure_wipe(state->hub_key_pending, sizeof(state->hub_key_pending));
+  secure_wipe(state->hub_key_pending_raw, sizeof(state->hub_key_pending_raw));
+  state->rekey_pub[0] = '\0';
+  state->rekey_sent_at = 0;
+  state->rekey_pushes = 0;
+  state->rekey_use_pending = state->rekey_pending_tried = false;
+}
+
+/* The admin who asked hears the outcome (one line; nothing when IRC is down). */
+static void rekey_tell(bot_state_t *state, const char *msg) {
+  if (state->rekey_nick[0] && state->server_fd != -1)
+    irc_printf(state, "PRIVMSG %s :%s\r\n", state->rekey_nick, msg);
+}
+
+/* The hub stores the pending key: it becomes the bot's key. */
+static void rekey_promote(bot_state_t *state, const char *how) {
+  OPENSSL_cleanse(state->hub_key_raw, sizeof(state->hub_key_raw));
+  memcpy(state->hub_key_raw, state->hub_key_pending_raw, HUB_KEY_RAW_LEN);
+  secure_wipe(state->hub_key, sizeof(state->hub_key));
+  usnprintf(state->hub_key, sizeof(state->hub_key), "%s", state->hub_key_pending);
+  hub_client_rekey_clear(state);
+  bot_self_pub_refresh(state);
+  bool saved = config_write_with_state_pass(state);
+  log_message(L_INFO, state, "[HUB] Rekey confirmed (%s): the new key is in use%s\n", how,
+              saved ? "" : "; WARNING: it could not be saved to the config file");
+  rekey_tell(state, saved ? "Rekey confirmed by the hub: the new key is in use."
+                          : "Rekey confirmed by the hub, but the new key could NOT be "
+                            "saved to the config file; fix the disk problem.");
+  state->rekey_nick[0] = '\0';
+}
+
+/* Push the pending key's public half under the current session. */
+static bool rekey_push(bot_state_t *state) {
+  if (!hub_client_push_delta(state, "pub", state->rekey_pub, time(NULL))) return false;
+  state->rekey_sent_at = time(NULL);
+  state->rekey_pushes++;
+  return true;
+}
+
+/* Give the pending key up: the current key goes back to the hub (a hub that
+ * took the pending one is put back), then the pending key is wiped. */
+static void rekey_withdraw(bot_state_t *state, const char *why) {
+  if (state->self_pub_set && state->hub_authenticated) {
+    char *b64 = base64_encode(state->self_pub, HUB_KEY_RAW_LEN);
+    if (b64) {
+      hub_client_push_delta(state, "pub", b64, time(NULL));
+      free(b64);
+    }
+  }
+  hub_client_rekey_clear(state);
+  config_write_with_state_pass(state);
+  log_message(L_INFO, state, "[HUB] Rekey withdrawn (%s): the current key stays\n", why);
+  char msg[256];
+  usnprintf(msg, sizeof(msg), "Rekey NOT done (%s); the current key stays. Run rekey again.", why);
+  rekey_tell(state, msg);
+  state->rekey_nick[0] = '\0';
+}
+
+bool hub_client_link_takes_rekey_ack(const bot_state_t *state) {
+  int ix = state->hub_dial_idx;
+  return state->hub_authenticated && ix >= 0 && ix < state->hub_count && ix < MAX_HUBS &&
+         state->hubs[ix].auth_mode == HUB_AUTHMODE_V2;
+}
+
+int hub_client_rekey_start(bot_state_t *state, const char *nick) {
+  if (state->hub_key_pending[0]) return REKEY_BUSY;
+  unsigned char priv[HUB_KEY_RAW_LEN], pub[HUB_KEY_RAW_LEN];
+  if (!crypto_generate_combined_keypair(priv, pub)) return REKEY_FAILED;
+  secure_wipe(pub, sizeof(pub));
+  char *b64 = base64_encode(priv, HUB_KEY_RAW_LEN);
+  if (!b64 || strlen(b64) >= sizeof(state->hub_key_pending)) {
+    if (b64) { secure_wipe(b64, strlen(b64)); free(b64); }
+    secure_wipe(priv, sizeof(priv));
+    return REKEY_FAILED;
+  }
+  usnprintf(state->hub_key_pending, sizeof(state->hub_key_pending), "%s", b64);
+  memcpy(state->hub_key_pending_raw, priv, HUB_KEY_RAW_LEN);
+  secure_wipe(b64, strlen(b64));
+  free(b64);
+  secure_wipe(priv, sizeof(priv));
+  /* on disk before the hub can store it: a crash after the push still has
+   * the key the hub may hold */
+  if (!hub_client_rekey_pub_set(state) || !config_write_with_state_pass(state)) {
+    hub_client_rekey_clear(state);
+    config_write_with_state_pass(state);
+    return REKEY_NOSAVE;
+  }
+  usnprintf(state->rekey_nick, sizeof(state->rekey_nick), "%s", nick ? nick : "");
+  if (!rekey_push(state)) {
+    hub_client_rekey_clear(state);
+    config_write_with_state_pass(state);
+    state->rekey_nick[0] = '\0';
+    return REKEY_NOPUSH;
+  }
+  log_message(L_INFO, state, "[HUB] Rekey: new public key sent to hub %s; waiting for its "
+              "confirmation\n", state->current_hub);
+  return REKEY_SENT;
+}
+
+/* CMD_REKEY_ACK "ok|<pub>" / "no|<pub>". */
+static void rekey_ack(bot_state_t *state, const char *payload) {
+  bool ok = strncmp(payload, "ok|", 3) == 0;
+  if ((!ok && strncmp(payload, "no|", 3) != 0) || !state->hub_key_pending[0] ||
+      strcmp(payload + 3, state->rekey_pub) != 0) {
+    log_message(L_DEBUG, state, "[DEBUG] [HUB] Rekey answer for no pending key: ignored\n");
+    return;
+  }
+  if (ok) rekey_promote(state, "the hub stores it");
+  else rekey_withdraw(state, "the hub refused the new key; config frozen by an upgrade run?");
+}
+
+/* The hub closed the link after our signature, before its ACK: it refused
+ * the key we signed with. */
+static void rekey_login_refused(bot_state_t *state) {
+  if (!state->hub_key_pending[0]) return;
+  int ix = state->hub_dial_idx;
+  const char *addr = ix >= 0 && ix < state->hub_count ? state->hubs[ix].addr : "?";
+  if (state->rekey_use_pending) {
+    state->rekey_use_pending = false;
+    state->rekey_pending_tried = true;
+    log_message(L_INFO, state, "[HUB] Warning: hub %s refused the unconfirmed new key as "
+                "well: back to the current key\n", addr);
+  } else if (!state->rekey_pending_tried) {
+    state->rekey_use_pending = true;
+    if (ix >= 0 && ix < state->hub_count && ix < MAX_HUBS) {
+      state->hub_tried &= ~(1u << ix);
+      state->hub_move_to = ix + 1; /* the same hub, next */
+    }
+    log_message(L_INFO, state, "[HUB] Hub %s refused our key while a rekey is unconfirmed: "
+                "the next login to it tries the new key\n", addr);
+  }
+}
+
+/* Authenticated: settle a pending rekey. */
+static void rekey_login_ok(bot_state_t *state) {
+  if (!state->hub_key_pending[0]) return;
+  if (state->rekey_use_pending) {
+    rekey_promote(state, "the hub took it at login");
+    return;
+  }
+  state->rekey_pending_tried = false;
+  if (!hub_client_link_takes_rekey_ack(state)) return; /* a 2.5.6 hub: wait for a 2.5.7 one */
+  if (state->rekey_pushes < REKEY_PUSH_MAX && rekey_push(state)) {
+    log_message(L_INFO, state, "[HUB] Hub %s holds our current key: the unconfirmed new key "
+                "is sent again\n", state->current_hub);
+    return;
+  }
+  rekey_withdraw(state, "no confirmation from the hub");
+}
+
+/* No answer within REKEY_ACK_WAIT: the link is dropped and the next login
+ * settles it.  True = dropped. */
+static bool rekey_ack_overdue(bot_state_t *state, time_t now) {
+  if (!state->rekey_sent_at || now - state->rekey_sent_at < REKEY_ACK_WAIT) return false;
+  state->rekey_sent_at = 0;
+  log_message(L_INFO, state, "[HUB] Warning: hub %s did not answer the rekey in %d s: "
+              "dropping the link to settle it at the next login\n", state->current_hub,
+              REKEY_ACK_WAIT);
+  hub_client_disconnect(state);
+  return true;
+}
+
+/* The key the handshake signs and derives with: the pending one for the one
+ * login try after a refusal, else the bot's key. */
+static bool hub_auth_key_decode(bot_state_t *state, unsigned char ed_priv[32],
+                                unsigned char x_priv[32]) {
+  if (state->rekey_use_pending && state->hub_key_pending[0]) {
+    memcpy(ed_priv, state->hub_key_pending_raw, 32);
+    memcpy(x_priv, state->hub_key_pending_raw + 32, 32);
+    return true;
+  }
+  return bot_key_decode(state, ed_priv, x_priv);
+}
+
 /* Encrypt one [cmd][len][payload] frame under the hub session key and send
  * it, authenticated or not (CMD_BOT_RETIRE_ACK answers mid-handshake).
  * Returns false (after disconnecting on a send error) if it could not. */
@@ -328,14 +544,17 @@ static void hub_client_retire(bot_state_t *state) {
 }
 
 /* Sign a domain-separated challenge with the Ed25519 private key.
- * msg = "irchub-bot-challenge-v1|UUID|" + hub_eph_pub(32) + challenge(32)
+ * v1 (legacy, nonce NULL): "irchub-bot-challenge-v1|UUID|" eph(32) challenge(32)
+ * v2 (2.5.7, HC-1):        "irchub-bot-challenge-v2|UUID|" eph(32) challenge(32)
+ *                          nonce(32)
  * sig_out is 64 bytes. */
 static bool ed25519_sign_challenge(bot_state_t *state,
                                    const unsigned char *challenge,
                                    const unsigned char *hub_eph_pub,
+                                   const unsigned char *nonce,
                                    unsigned char sig_out[64]) {
   unsigned char ed_priv[32], x_priv[32];
-  if (!bot_key_decode(state, ed_priv, x_priv)) return false;
+  if (!hub_auth_key_decode(state, ed_priv, x_priv)) return false;
   secure_wipe(x_priv, 32);
 
   EVP_PKEY *pk = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, ed_priv, 32);
@@ -345,10 +564,11 @@ static bool ed25519_sign_challenge(bot_state_t *state,
     return false;
   }
 
-  /* Build: "irchub-bot-challenge-v1|UUID|" + hub_eph_pub(32) + challenge(32) */
+  /* Build: "irchub-bot-challenge-v{1,2}|UUID|" + hub_eph_pub(32) + challenge(32)
+   * [+ nonce(32)] */
   size_t uuid_len = strlen(state->bot_uuid);
-  size_t prefix_len = 24 + uuid_len + 1;  /* "irchub-bot-challenge-v1|" + uuid + "|" */
-  size_t msg_len = prefix_len + 32 + 32;
+  size_t prefix_len = 24 + uuid_len + 1;  /* "irchub-bot-challenge-vN|" + uuid + "|" */
+  size_t msg_len = prefix_len + 32 + 32 + (nonce ? BOT_AUTH_NONCE_LEN : 0);
   unsigned char *msg = malloc(msg_len);
   if (!msg) {
     EVP_PKEY_free(pk);
@@ -356,11 +576,13 @@ static bool ed25519_sign_challenge(bot_state_t *state,
     return false;
   }
   size_t off = 0;
-  memcpy(msg + off, "irchub-bot-challenge-v1|", 24); off += 24;
+  memcpy(msg + off, nonce ? "irchub-bot-challenge-v2|" : "irchub-bot-challenge-v1|", 24);
+  off += 24;
   memcpy(msg + off, state->bot_uuid, uuid_len);       off += uuid_len;
   msg[off++] = '|';
   memcpy(msg + off, hub_eph_pub, 32);                 off += 32;
-  memcpy(msg + off, challenge, 32);
+  memcpy(msg + off, challenge, 32);                   off += 32;
+  if (nonce) memcpy(msg + off, nonce, BOT_AUTH_NONCE_LEN);
 
   EVP_MD_CTX *md = EVP_MD_CTX_new();
   bool ok = false;
@@ -377,13 +599,17 @@ static bool ed25519_sign_challenge(bot_state_t *state,
   return ok;
 }
 
-// Derive session key: X25519(bot_x_priv, hub_eph_pub) → HKDF → session_key
+/* Derive session key: X25519(bot_x_priv, hub_eph_pub) → HKDF → session_key.
+ * v1 (legacy, nonce NULL): salt = challenge, info "irchub-bot-session-v1|UUID"
+ * v2 (2.5.7, HC-1):        salt = challenge || nonce,
+ *                          info "irchub-bot-session-v2|UUID" */
 static bool x25519_derive_session_key(bot_state_t *state,
                                       const unsigned char hub_eph_pub[32],
                                       const unsigned char challenge[32],
+                                      const unsigned char *nonce,
                                       unsigned char session_key_out[32]) {
   unsigned char ed_priv[32], x_priv[32];
-  if (!bot_key_decode(state, ed_priv, x_priv)) return false;
+  if (!hub_auth_key_decode(state, ed_priv, x_priv)) return false;
   secure_wipe(ed_priv, 32);
 
   // X25519 ECDH (rejects a low-order hub_eph_pub)
@@ -395,14 +621,22 @@ static bool x25519_derive_session_key(bot_state_t *state,
     return false;
   }
 
-  // HKDF-SHA256: ikm=shared, salt=challenge, info="irchub-bot-session-v1|UUID"
   unsigned char info[96];
-  int info_len = usnprintf((char *)info, sizeof(info),
-                          "irchub-bot-session-v1|%s", state->bot_uuid);
-  int rc = crypto_hkdf_sha256(shared, 32, challenge, 32,
-                               info, (size_t)info_len,
-                               session_key_out, 32);
+  int info_len = usnprintf((char *)info, sizeof(info), "irchub-bot-session-v%d|%s",
+                           nonce ? 2 : 1, state->bot_uuid);
+  unsigned char salt[32 + BOT_AUTH_NONCE_LEN];
+  size_t salt_len = 32;
+  memcpy(salt, challenge, 32);
+  if (nonce) {
+    memcpy(salt + 32, nonce, BOT_AUTH_NONCE_LEN);
+    salt_len += BOT_AUTH_NONCE_LEN;
+  }
+  int rc = (info_len > 0 && info_len < (int)sizeof(info))
+               ? crypto_hkdf_sha256(shared, 32, salt, salt_len, info, (size_t)info_len,
+                                    session_key_out, 32)
+               : -1;
   secure_wipe(shared, 32);
+  secure_wipe(salt, sizeof(salt));
   if (rc != 0) {
     log_message(L_INFO, state, "[HUB] HKDF failed\n");
     return false;
@@ -410,9 +644,34 @@ static bool x25519_derive_session_key(bot_state_t *state,
   return true;
 }
 
+/* 2.5.7 (HC-1): the hub closed the link after our first frame and before any
+ * answer.  For the v2 frame that is what a 2.5.6 hub does: it is dialed with
+ * the legacy frame next (once, this round). */
+static void hub_auth_dropped(bot_state_t *state, int idx) {
+  if (idx < 0 || idx >= state->hub_count || idx >= MAX_HUBS || !g_auth_v2) return;
+  hub_entry_t *he = &state->hubs[idx];
+  he->auth_mode = HUB_AUTHMODE_LEGACY_TRY;
+  state->hub_tried &= ~(1u << idx); /* the legacy try belongs to this round */
+  if (!he->fallback_logged) {
+    he->fallback_logged = true;
+    log_message(L_INFO, state,
+                "[HUB] Hub %s dropped the v2 handshake frame (a 2.5.6 hub?): the next "
+                "dial to it uses the legacy frame\n", he->addr);
+  }
+}
+
 void hub_client_disconnect(bot_state_t *state) {
   bool was_up = state->hub_authenticated;
   bool was_dialing = state->hub_fd != -1 || state->hub_connecting;
+  bool was_stable = was_up && state->hub_connect_time > 0 &&
+                    time(NULL) - state->hub_connect_time >= LINK_STABLE_SECS;
+  if (auth_state == HUB_AUTH_SENT_UUID && g_auth_closed && !g_auth_answered)
+    hub_auth_dropped(state, state->hub_dial_idx);
+  if (auth_state == HUB_AUTH_SENT_SIGNATURE && g_auth_closed && !state->hub_authenticated)
+    rekey_login_refused(state);
+  state->rekey_sent_at = 0; /* an answer on this link is no longer coming */
+  hub_auth_nonce_wipe();
+  g_auth_v2 = g_auth_answered = g_auth_closed = false;
   if (state->hub_fd != -1) {
     shutdown(state->hub_fd, SHUT_RDWR);
     close(state->hub_fd);
@@ -438,13 +697,17 @@ void hub_client_disconnect(bot_state_t *state) {
   state->current_hub[0] = '\0'; // Clear current hub tracking
   state->last_hub_connect_attempt = time(NULL);
   state->hub_cfg_synced = false;
-  if (was_up) {
+  if (was_stable) {
     /* A link that worked and dropped (the hub restarting, most often): a
      * different hub next, after a short spread so bots do not all redial in
      * the same second; a lone hub is tried again. */
     state->hub_tried = state->hub_dial_idx >= 0 ? 1u << state->hub_dial_idx : 0;
     state->hub_rounds_failed = 0;
     state->hub_retry_delay = rand() % HUB_DROP_JITTER;
+  } else if (was_up) {
+    /* Up for less than LINK_STABLE_SECS: no forgiveness, a failed attempt. */
+    state->hub_tried |= state->hub_dial_idx >= 0 ? 1u << state->hub_dial_idx : 0;
+    hub_attempt_failed(state);
   } else if (was_dialing) {
     hub_attempt_failed(state); /* refused, timed out or dropped in the handshake */
   }
@@ -475,6 +738,23 @@ bool hub_client_data_waiting(bot_state_t *state) {
   return recv(state->hub_fd, &b, 1, MSG_PEEK | MSG_DONTWAIT) > 0;
 }
 
+/* 2.5.7 (HC-5): LINK_SEQ_DEADLINE after authentication the link must have
+ * seen the hub's "offer" and the hub's "go" for ours; a link that has not is
+ * dropped (a stripped offer or go would leave it unsequenced).  True = it was
+ * dropped. */
+static bool hub_link_seq_overdue(bot_state_t *state, time_t now) {
+  if (!state->hub_authenticated || state->hub_connect_time <= 0) return false;
+  if (state->hub_link_offered && state->hub_link_rx_seq) return false;
+  if (now - state->hub_connect_time < LINK_SEQ_DEADLINE) return false;
+  log_message(L_INFO, state,
+              "[HUB] Warning: hub %s did not finish the sequenced link framing in %d s "
+              "(its offer %s, its go %s): dropping the link\n", state->current_hub,
+              LINK_SEQ_DEADLINE, state->hub_link_offered ? "seen" : "missing",
+              state->hub_link_rx_seq ? "seen" : "missing");
+  hub_client_disconnect(state);
+  return true;
+}
+
 static void chan_event_flush_summary(bot_state_t *state, time_t now);
 
 void hub_client_heartbeat(bot_state_t *state) {
@@ -482,6 +762,8 @@ void hub_client_heartbeat(bot_state_t *state) {
       !state->hub_authenticated || state->hub_fd == -1)
     return;
   time_t now = time(NULL);
+  if (hub_link_seq_overdue(state, now)) return;
+  if (rekey_ack_overdue(state, now)) return;
   /* Presence is cheap and self-throttling, so it rides the same tick as the
    * keepalive rather than needing a timer of its own. */
   hub_client_send_presence(state, false);
@@ -546,7 +828,12 @@ static void hub_client_link_ord_bump(bot_state_t *state) {
   char tmp[64], buf[32];
   usnprintf(tmp, sizeof(tmp), "%s.tmp", LINK_ORD_FILE);
   int n = usnprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)v);
-  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0 && errno == EEXIST) {
+    /* a stale or planted tmp: drop it (unlink never follows) and recreate */
+    (void)unlink(tmp);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  }
   bool ok = fd >= 0;
   if (ok) {
     ok = write(fd, buf, (size_t)n) == (ssize_t)n && fsync(fd) == 0;
@@ -652,7 +939,10 @@ static void hub_client_send_upgrade_progress(bot_state_t *state, const char *id,
   if (n > 0 && n < (int)sizeof(payload)) hub_send_frame(state, CMD_UPGRADE_PROGRESS, payload, n);
 }
 
-void hub_client_stage_tick(bot_state_t *state) {
+static void hub_client_commit_now(bot_state_t *state, const char *id, const char *ver,
+                                  const char *variant);
+
+static void hub_client_stage_report(bot_state_t *state) {
   char id[64], status[256];
   if (!updater_stage_tick(id, sizeof(id), status, sizeof(status))) return;
   /* No link: keep it owed, so the hub hears it once the link is back. */
@@ -665,6 +955,35 @@ void hub_client_stage_tick(bot_state_t *state) {
   bool fell_back = strncmp(status, "staged|", 7) == 0 && strstr(status, "; the ") != NULL;
   log_message(fell_back ? L_INFO : L_DEBUG, state, "[UPGRADE] Stage of %s: %s\n", id, status);
   hub_client_send_upgrade_progress(state, id, status);
+}
+
+void hub_client_stage_tick(bot_state_t *state) {
+  /* the stage's own report first: the hub hears "staged" or "failed" before
+   * the commit's outcome */
+  hub_client_stage_report(state);
+  if (!state->upgrade_commit_wait[0]) return;
+  if (strcmp(state->upgrade_id, state->upgrade_commit_wait) != 0) {
+    state->upgrade_commit_wait[0] = '\0'; /* aborted or replaced meanwhile */
+    return;
+  }
+  char code[16], note[192], id[64];
+  int st = updater_stage_state(state->upgrade_commit_wait, state->upgrade_target, code, sizeof(code),
+                               note, sizeof(note));
+  if (st == 0) return;
+  usnprintf(id, sizeof(id), "%s", state->upgrade_commit_wait);
+  state->upgrade_commit_wait[0] = '\0';
+  if (st > 0) {
+    hub_client_commit_now(state, id, state->upgrade_target, state->upgrade_variant);
+    return;
+  }
+  char why[sizeof(code) + 8 + sizeof(note)];
+  usnprintf(why, sizeof(why), "stage %s: %s", code, note);
+  log_message(L_INFO, state, "[UPGRADE] Commit %s refused: %s\n", id, why);
+  /* a signature or hash that does not hold is the release's fault: the run
+   * must stop, as at COMMIT */
+  bool integrity = strcmp(code, "sig") == 0 || strcmp(code, "hash") == 0;
+  hub_client_send_upgrade_result(state, id, integrity ? "fail" : "skip", why);
+  state->upgrade_id[0] = '\0';
 }
 
 static void hub_client_send_upgrade_ready(bot_state_t *state, const char *id,
@@ -812,7 +1131,7 @@ void hub_client_send_activity(bot_state_t *state) {
   int len = 0, total = nu + nm + state->cfg_ban_count;
   int first = 0; /* first record index in the current chunk */
   for (int i = 0; i <= total; i++) {
-    char line[MAX_MASK_LEN + MAX_CHAN + 96];
+    char line[3 * MAX_MASK_LEN + 3 * MAX_CHAN + 96]; /* escaped: ~3x per "|" */
     int w = 0;
     if (i < nu) {
       const user_record_t *u = &state->user_records[i];
@@ -970,11 +1289,27 @@ static void hub_client_handle_upgrade_commit(bot_state_t *state,
     hub_client_send_upgrade_result(state, id, "skip", "prepare expired");
     return;
   }
+  if (variant[0]) usnprintf(state->upgrade_variant, sizeof(state->upgrade_variant), "%s", variant);
+  if (state->upgrade_commit_wait[0] && strcmp(state->upgrade_commit_wait, id) == 0)
+    return; /* a repeat: the stage is already on it */
+  char code[16], note[192];
+  if (updater_stage_state(id, ver, code, sizeof(code), note, sizeof(note)) != 1) {
+    /* Nothing staged (it expired, failed, or the run never sent STAGE): the
+     * stage child gets the build ready, with its beats telling the hub it is
+     * alive, and hub_client_stage_tick commits when it is (review UT-4). */
+    updater_stage_start(state->executable_path, id, ver, state->upgrade_variant);
+    usnprintf(state->upgrade_commit_wait, sizeof(state->upgrade_commit_wait), "%s", id);
+    log_message(L_INFO, state, "[UPGRADE] Commit %s: no build staged yet; staging %s first\n", id, ver);
+    return;
+  }
+  hub_client_commit_now(state, id, ver, state->upgrade_variant);
+}
 
+/* The staged build for this run goes in.  Returns only when it could not. */
+static void hub_client_commit_now(bot_state_t *state, const char *id, const char *ver,
+                                  const char *variant) {
   const char *err = NULL;
-  if (!updater_hub_commit(state, id, ver,
-                          variant[0] ? variant : state->upgrade_variant,
-                          &err)) {
+  if (!updater_hub_commit(state, id, ver, variant, true, &err)) {
     /* Nothing was changed on disk; stay on this build and say why. */
     log_message(L_INFO, state, "[UPGRADE] Commit %s refused: %s\n", id,
                 err ? err : "unknown error");
@@ -982,8 +1317,7 @@ static void hub_client_handle_upgrade_commit(bot_state_t *state,
      * although nothing here changed: every node would hit the same artifact
      * and the run must stop.  Anything else is this bot's own refusal. */
     static const char *const marks[] = {
-        "SHA-256 mismatch", "signature INVALID", "is not a ircbot release",
-        "untrusted artifact URL"};
+        UPD_MARK_SHA, UPD_MARK_SIG, UPD_MARK_PRODUCT, UPD_MARK_URL};
     bool integrity = false;
     for (size_t i = 0; err && i < sizeof(marks) / sizeof(marks[0]); i++)
       if (strstr(err, marks[i])) integrity = true;
@@ -1007,6 +1341,7 @@ static void hub_client_handle_upgrade_abort(bot_state_t *state,
               id[0] ? id : "(no id)", reason[0] ? reason : "no reason given");
   updater_stage_clear();
   state->upgrade_id[0] = '\0';
+  state->upgrade_commit_wait[0] = '\0';
   state->upgrade_prepared = 0;
   /* Only the run that installed the build we are running may take it back.
    * A bot that refused the COMMIT (a bad hash, no .ircbot.pass) never moved,
@@ -1025,6 +1360,14 @@ static void hub_client_handle_upgrade_abort(bot_state_t *state,
     hub_client_send_upgrade_result(state, id[0] ? id : "-", "aborted",
                                    "nothing retained to roll back to");
   /* A successful rollback execs; the hub sees the old version reappear. */
+}
+
+/* Control bytes and DEL in a hub-relayed display field become a space, so a
+ * relayed name cannot carry IRC colour/CTCP bytes or a stray CR into an
+ * admin's output (review 2026-12-13 HC-7). */
+static void tree_field_clean(char *s) {
+  for (; *s; s++)
+    if ((unsigned char)*s < 0x20 || (unsigned char)*s == 0x7f) *s = ' ';
 }
 
 /* Ingest a CMD_BOT_TREE push.  Every field is hub-supplied text that ends up
@@ -1115,6 +1458,11 @@ static void hub_client_process_tree(bot_state_t *state, char *payload,
       continue;
     }
     if (strcmp(row.name, "-") == 0) row.name[0] = '\0';
+    tree_field_clean(row.name);
+    tree_field_clean(row.uuid);
+    tree_field_clean(row.version);
+    tree_field_clean(row.variant);
+    tree_field_clean(row.server);
     if (row.depth < 0) row.depth = 0;
     if (row.depth > MAX_TREE_DEPTH) row.depth = MAX_TREE_DEPTH;
     state->bot_tree[count++] = row;
@@ -1354,8 +1702,16 @@ static void hub_client_process_tree_delta(bot_state_t *state, char *payload, int
     nl++;
   }
 
+  /* An applicable delta deletes at most every old row and adds at most every
+   * new one, so more ops than twice the rows we track cannot be one: refuse a
+   * huge frame before it costs a rescan per op. */
+  int nops = 0;
   for (char *op = strtok_r(NULL, "\n", &saveptr); op && !overflow;
        op = strtok_r(NULL, "\n", &saveptr)) {
+    if (++nops > 2 * DROWS_MAX) {
+      overflow = true;
+      break;
+    }
     char *u = NULL, *row = NULL, ru[64] = "";
     if (op[0] == '-' && op[1] == '|') {
       u = op + 2;
@@ -1417,8 +1773,12 @@ static void hub_client_process_tree_delta(bot_state_t *state, char *payload, int
 
   /* Accept: the applied tree matches the hub's.  Re-parse it for the renderer
    * (a separate copy; process_tree mangles what it parses). */
-  if (o < 0 || o > TREE_RAW_MAX) {
-    hub_client_request_tree_pull(state, "tree too large");
+  if (o <= 0) {
+    /* The delta emptied the tree: process_tree ignores an empty payload, so
+     * clear it here or the stale rows stay (review 2026-12-13 HC-15). */
+    state->bot_tree_raw_len = 0;
+    state->bot_tree_count = 0;
+    state->bot_tree_ts = time(NULL);
     return;
   }
   static char parsebuf[TREE_RAW_MAX + 1];
@@ -1437,8 +1797,13 @@ bool hub_client_push_delta(bot_state_t *state, const char *key,
       !state->hub_authenticated) return false;
 
   char payload[MAX_BUFFER];
+  /* h/n carry a name the full push escapes ('|' -> %7C); the hub stores the
+   * value as sent and splits the delta on '|'. */
+  const char *wire = value ? value : "";
+  if (value && (key[0] == 'h' || key[0] == 'n') && key[1] == '\0')
+    wire = field_esc_tmp(value);
   int pay_len = usnprintf(payload, sizeof(payload), "%s|%s|%ld",
-                         key, value ? value : "", (long)(ts ? ts : time(NULL)));
+                         key, wire, (long)(ts ? ts : time(NULL)));
   /* The whole frame -- length, IV, [cmd][len:4], payload, tag -- must fit
    * plain[] / cipher[] and the hub's MAX_BUFFER receive cap; a payload just
    * under sizeof(payload) ran both buffers past their end. */
@@ -1503,7 +1868,7 @@ static int hub_client_hublist_line(const bot_state_t *state, char *out, size_t c
  * record on every connect.  (The retired bot password p| is never sent.)
  */
 static void hub_client_generate_config_payload(bot_state_t *state, char *buffer,
-                                               int max_len) {
+                                               int max_len, int *ban_end) {
   int offset = 0;
   int written;
   const bool hub_only = is_opt_set(state, OPT_HUB_ONLY_MUTATIONS);
@@ -1564,6 +1929,7 @@ static void hub_client_generate_config_payload(bot_state_t *state, char *buffer,
     memcpy(buffer + offset, bl, (size_t)n);
     offset += n;
     buffer[offset] = '\0';
+    if (ban_end) ban_end[i] = offset; /* HC-2: written, ends here */
   }
 
   /* Admin/oper/mask records are hub-authoritative — bots receive them from hub,
@@ -1772,6 +2138,7 @@ void hub_client_push_admin_delta(bot_state_t *state) {
                 state->mask_record_count, frames, frames == 1 ? "" : "s");
 }
 
+#define CFG_PUSH_BUF (8 * MAX_BUFFER) /* the full push, before it is split */
 /**
  * Push full config to hub
  * Called: After authentication, after config changes
@@ -1784,29 +2151,57 @@ void hub_client_push_config(bot_state_t *state) {
     return; // Not hub-managed or not connected
   }
 
-  char payload[MAX_BUFFER];
-  hub_client_generate_config_payload(state, payload, sizeof(payload));
-
-  if (strlen(payload) == 0) {
-    log_message(L_DEBUG, state, "[HUB] No config to push\n");
+  /* HC-2: the full push can exceed one frame (many pending bans, long
+   * reasons), so it is built in a heap buffer and sent as several
+   * CMD_CONFIG_PUSH frames cut at line boundaries (the hub applies each line
+   * on its own, LWW by stamp; ni|/hl| lead, so they ride the first frame).
+   * push_pending is cleared only for B| lines of a frame that went out. */
+  const int chunk_cap = MAX_BUFFER - 64; /* what hub_seal_frame accepts */
+  char *payload = malloc(CFG_PUSH_BUF);
+  int *ban_end = calloc((size_t)(state->cfg_ban_count > 0 ? state->cfg_ban_count : 1),
+                        sizeof(int));
+  if (!payload || !ban_end) {
+    free(payload);
+    free(ban_end);
+    log_message(L_INFO, state, "[HUB] Failed to push config (out of memory)\n");
     return;
   }
+  hub_client_generate_config_payload(state, payload, CFG_PUSH_BUF, ban_end);
+  int total = (int)strlen(payload);
 
-  log_message(L_DEBUG, state, "[HUB-SYNC] Pushing config to hub (%zu bytes)\n",
-              strlen(payload));
-
-  /* One seal path for every frame (review 6).  It also bounds the frame to
-   * MAX_BUFFER: the inline copy here sealed a payload near sizeof(payload)
-   * into cipher[MAX_BUFFER] with no room for the length, IV and tag. */
-  int pay_len = (int)strlen(payload);
-  if (hub_seal_frame(state, CMD_CONFIG_PUSH, payload, pay_len)) {
-    for (int i = 0; i < state->cfg_ban_count; i++)
-      state->cfg_bans[i].push_pending = false;
-    log_message(L_INFO, state, "[HUB] Config pushed to hub\n");
+  if (total == 0) {
+    log_message(L_DEBUG, state, "[HUB] No config to push\n");
   } else {
-    log_message(L_INFO, state, "[HUB] Failed to push config (%d bytes)\n", pay_len);
+    log_message(L_DEBUG, state, "[HUB-SYNC] Pushing config to hub (%d bytes)\n", total);
+    int start = 0, frames = 0;
+    bool ok = true;
+    while (start < total) {
+      int end = total;
+      if (total - start > chunk_cap) {
+        end = start + chunk_cap;
+        while (end > start && payload[end - 1] != '\n') end--;
+        if (end == start) { ok = false; break; } /* one line over a frame */
+      }
+      if (!hub_send_frame(state, CMD_CONFIG_PUSH, payload + start, end - start)) {
+        ok = false;
+        break;
+      }
+      frames++;
+      for (int i = 0; i < state->cfg_ban_count; i++)
+        if (ban_end[i] > start && ban_end[i] <= end)
+          state->cfg_bans[i].push_pending = false;
+      start = end;
+    }
+    if (ok)
+      log_message(L_INFO, state, "[HUB] Config pushed to hub (%d frame%s)\n", frames,
+                  frames == 1 ? "" : "s");
+    else
+      log_message(L_INFO, state, "[HUB] Failed to push config (%d of %d bytes sent)\n",
+                  start, total);
   }
-  secure_wipe(payload, sizeof(payload));
+  secure_wipe(payload, CFG_PUSH_BUF);
+  free(payload);
+  free(ban_end);
 }
 
 /* Push what this bot saw on a channel (K|) after a live MODE change or a
@@ -1816,7 +2211,7 @@ void hub_client_push_channel(bot_state_t *state, chan_t *chan) {
   if (state->hub_count == 0 || state->hub_fd == -1 ||
       !state->hub_authenticated || !chan->is_managed || chan->l_ts == 0)
     return;
-  char payload[MAX_CHAN + MAX_KEY + 48];
+  char payload[CHAN_K_LINE_MAX];
   int pay_len = chan_format_l(chan, payload, sizeof(payload));
   if (pay_len > 0 && hub_send_frame(state, CMD_CONFIG_PUSH, payload, pay_len)) {
     chan->enf_pending = false;
@@ -1878,6 +2273,39 @@ static void chan_event_flush_summary(bot_state_t *state, time_t now) {
   lim->widx = (lim->widx + 1) % CHAN_EVENT_WINDOW_MAX;
   if (hub_send_frame(state, CMD_CHAN_EVENT, out, n))
     lim->suppressed = 0;
+}
+
+/* A CMD_BOT_FLOOD source: printable, no '|', no space, 1..FLOOD_SRC_MAX. */
+static bool flood_src_ok(const char *s) {
+  size_t n = s ? strlen(s) : 0;
+  if (n == 0 || n > FLOOD_SRC_MAX) return false;
+  for (; *s; s++)
+    if ((unsigned char)*s <= 0x20 || (unsigned char)*s >= 0x7f || *s == '|') return false;
+  return true;
+}
+
+bool hub_client_flood_report(bot_state_t *state, const char *kind, const char *source,
+                             int n, int s, long long since_ms, long long until_ms) {
+  if (!kind || !flood_src_ok(source) || !state->hub_link_v2 || state->hub_fd == -1 ||
+      !state->hub_authenticated)
+    return false;
+  time_t now = time(NULL);
+  if (now - state->flood_rep_window >= FLOOD_REPORT_WINDOW_SECS) {
+    state->flood_rep_window = now;
+    state->flood_rep_count = 0;
+  }
+  if (state->flood_rep_count >= FLOOD_REPORT_MAX) return false; /* the next link-up replays */
+  /* monotonic ms -> unix seconds */
+  long long mono = flood_now_ms();
+  long long since = since_ms > 0 ? (long long)now - (mono - since_ms) / 1000 : 0;
+  long long until = until_ms > 0 ? (long long)now + (until_ms - mono + 999) / 1000 : 0;
+  if (since < 0) since = 0;
+  char out[32 + FLOOD_SRC_MAX + 64];
+  int w = usnprintf(out, sizeof(out), "%s|%s|%d:%d|%lld|%lld", kind, source, n < 0 ? 0 : n,
+                    s < 0 ? 0 : s, since, until);
+  if (w <= 0 || w >= (int)sizeof(out)) return false;
+  state->flood_rep_count++;
+  return hub_send_frame(state, CMD_BOT_FLOOD, out, w);
 }
 
 bool hub_client_chan_event(bot_state_t *state, const char *chan,
@@ -2094,6 +2522,44 @@ static int access_table_changes(const bot_state_t *state,
   return changes + (nc - matched);
 }
 
+/* c| from the hub, held to HC-14's strictness (review 2026-12-17 RHC-C1):
+ * chan|key|modes|op|ts, or chan|key|op|ts (modes 0).  The key may be empty:
+ * the hubs write chan|key|modes|op, chan||modes|op and, for a deleted
+ * channel, chan||del (hub_storage_update_global_entry), each with |ts.  The
+ * op is exactly add or del and every number a strict stamp; anything else
+ * (a 3-field line without its stamp, an unknown op) is skipped. */
+static bool hub_chan_rec_parse(const char *data, char chan[MAX_CHAN], char key[MAX_KEY],
+                               int *modes, char op[8], long long *ts) {
+  const char *f[5];
+  size_t fl[5];
+  int n = 0;
+  for (const char *p = data;;) {
+    if (n == 5) return false; /* more than five fields */
+    const char *bar = strchr(p, '|');
+    f[n] = p;
+    fl[n] = bar ? (size_t)(bar - p) : strlen(p);
+    n++;
+    if (!bar) break;
+    p = bar + 1;
+  }
+  if (n != 4 && n != 5) return false;
+  int oi = n - 2;
+  if (fl[0] == 0 || fl[0] >= MAX_CHAN || fl[1] >= MAX_KEY || fl[oi] != 3 ||
+      (memcmp(f[oi], "add", 3) != 0 && memcmp(f[oi], "del", 3) != 0))
+    return false;
+  long long m = 0;
+  if (n == 5 && !stamp_parse(f[2], fl[2], &m)) return false;
+  if (!stamp_parse(f[n - 1], fl[n - 1], ts)) return false;
+  memcpy(chan, f[0], fl[0]);
+  chan[fl[0]] = '\0';
+  memcpy(key, f[1], fl[1]);
+  key[fl[1]] = '\0';
+  memcpy(op, f[oi], 3);
+  op[3] = '\0';
+  *modes = (int)m;
+  return true;
+}
+
 static void hub_client_process_config_data(bot_state_t *state, const char *payload) {
   if (!payload) return;
   log_message(L_DEBUG, state, "[HUB-SYNC] Processing config data from hub\n");
@@ -2153,7 +2619,9 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
 
   /* Change 5: static, sized to a full config payload so a large hub config is
    * parsed whole (no truncation).  Single-threaded, non-reentrant. */
-  static char work_buf[MAX_CONFIG_PAYLOAD];
+  /* Sized to the largest frame, not MAX_CONFIG_PAYLOAD: a payload can be up
+   * to MAX_HUB_FRAME-33 and must never be cut (review 2026-12-13 HC-10). */
+  static char work_buf[MAX_HUB_FRAME];
   size_t work_len = strnlen(payload, sizeof(work_buf) - 1);
   memcpy(work_buf, payload, work_len);
   work_buf[work_len] = '\0';
@@ -2164,6 +2632,8 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
    * trust).  Static like work_buf: single-threaded, non-reentrant. */
   static char listed_uuids[MAX_TRUSTED_BOTS][37];
   int listed_count = 0;
+  /* R| / U|: the order's log line waits for the U| after it (2.5.7 HP-1) */
+  bool saw_order = false, order_new = false, saw_unplaced = false, unplaced_new = false;
 
   char *saveptr;
   char *line = strtok_r(work_buf, "\n", &saveptr);
@@ -2195,7 +2665,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
     /* uf| / uc|: admin flags and oper channel bindings (access.c) */
     if (line[0] == 'u' && (line[1] == 'f' || line[1] == 'c') && line[2] == '|') {
       /* counted against the saved tables after the parse */
-      if (!access_ingest(state, line[1], line + 3, false, NULL))
+      if (!access_ingest(state, line[1], line + 3, NULL))
         log_message(L_DEBUG, state, "[HUB-SYNC] Malformed %.2s| record ignored\n", line);
       line = strtok_r(NULL, "\n", &saveptr);
       continue;
@@ -2213,36 +2683,19 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
     switch (type) {
     case 'c': // Channel
     {
-      char chan[MAX_CHAN], key[MAX_KEY], op[8];
-      long long ts = 0; /* the old 4-field form can match without one */
-      int parsed;
+      char chan[MAX_CHAN], key[MAX_KEY] = "", op[8];
+      long long ts = 0;
       int modes_val = 0;
-
-      /* Try new 5-field format: chan|key|modes|op|ts */
-      parsed = usscanf(data, "%64[^|]|%30[^|]|%d|%7[^|]|%lld",
-                      chan, key, &modes_val, op, &ts);
-      if (parsed < 5) {
-        /* Try new 5-field without key: chan||modes|op|ts */
-        modes_val = 0;
-        parsed = usscanf(data, "%64[^|]||%d|%7[^|]|%lld",
-                        chan, &modes_val, op, &ts);
-        if (parsed >= 4) {
-          key[0] = '\0';
-        } else {
-          /* Fall back to old 4-field: chan|key|op|ts */
-          modes_val = 0;
-          parsed = usscanf(data, "%64[^|]|%30[^|]|%7[^|]|%lld",
-                          chan, key, op, &ts);
-          if (parsed < 3) {
-            /* Old 4-field without key: chan||op|ts */
-            parsed = usscanf(data, "%64[^|]||%7[^|]|%lld", chan, op, &ts);
-            key[0] = '\0';
-          }
-        }
+      bool parsed = hub_chan_rec_parse(data, chan, key, &modes_val, op, &ts);
+      if (parsed) field_unescape_inplace(chan);
+      if (parsed && !chan_key_valid(key)) {
+        /* the one key check (review 2026-12-13 CG-2) */
+        log_message(L_INFO, state, "[HUB] Ignoring a c| line with an invalid key for %s\n",
+                    chan);
+        parsed = false;
       }
-      if (parsed >= 3) field_unescape_inplace(chan);
 
-      if (parsed >= 3) {
+      if (parsed) {
         bool is_add = (strcmp(op, "add") == 0);
         chan_t *c = channel_find(state, chan);
 
@@ -2265,7 +2718,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
           }
         } else if (c) {
           // Compare timestamps (a same-second del beats an add: lww_accepts)
-          if (lww_accepts((time_t)ts, is_add, c->timestamp, c->is_managed)) {
+          if (lww_accepts_ckey((time_t)ts, is_add, key, c->timestamp, c->is_managed, c->ckey)) {
             // Hub has newer data
             usnprintf(c->ckey, sizeof(c->ckey), "%s", key);
             if (c->l_ts == 0) c->modes = (chan_mode_t)(modes_val & (M_K | M_I));
@@ -2304,6 +2757,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
           log_message(L_DEBUG, state, "[HUB-SYNC] Skipped del for non-existent channel: %s\n", chan);
         }
       }
+      secure_wipe(key, sizeof(key));
     } break;
 
     case 'm': // Usermask record (new: uuid|mask|add/del|last_used|ts)
@@ -2319,11 +2773,27 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
           char uuid[37], mask_s[MAX_MASK_LEN], act[8];
           long long last_used, ts;
           usnprintf(uuid,   sizeof(uuid),   "%.*s",(int)(p1-data),data);
-          usnprintf(mask_s, sizeof(mask_s), "%.*s",(int)(p2-p1-1),p1+1);
+          size_t mask_len = (size_t)(p2 - p1 - 1);
+          if (mask_len >= sizeof(mask_s)) {
+            log_message(L_INFO, state, "[HUB-SYNC] Ignoring an m| line with an over-long mask\n");
+            break;
+          }
+          memcpy(mask_s, p1 + 1, mask_len);
+          mask_s[mask_len] = '\0';
           field_unescape_inplace(mask_s);
+          char escaped[MAX_MASK_LEN];
+          if (!field_escape(mask_s, escaped, sizeof(escaped))) {
+            log_message(L_INFO, state, "[HUB-SYNC] Ignoring an m| line with an over-long mask\n");
+            break;
+          }
           usnprintf(act,    sizeof(act),    "%.*s",(int)(p3-p2-1),p2+1);
-          last_used = atoll(p3+1); ts = atoll(p4+1);
-          bool is_active = (strncmp(act,"add",3)==0);
+          /* Strict stamps and an exact action word (review 2026-12-13
+           * HC-14); a malformed record is skipped, never taken at 0. */
+          if (!stamp_parse(p3+1, (size_t)(p4-p3-1), &last_used) ||
+              !stamp_parse(p4+1, strcspn(p4+1, "|"), &ts) ||
+              (strcmp(act, "add") != 0 && strcmp(act, "del") != 0))
+            break;
+          bool is_active = (strcmp(act,"add")==0);
           mask_record_t *found_m = NULL;
           for (int mi=0; mi<state->mask_record_count; mi++) {
             if (strcmp(state->mask_records[mi].uuid,uuid)==0 &&
@@ -2402,7 +2872,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
        * and the bot keeps enforcing e.g. opt 'h' after the network dropped it. */
       bool ok = (data[0] == '|')
                     ? (usscanf(data + 1, "%lld", &ts) == 1)
-                    : (usscanf(data, "%32[^|]|%lld", flags, &ts) >= 1);
+                    : (usscanf(data, "%32[^|]|%lld", flags, &ts) == 2);
       if (ok) {
         char clean[MAX_OPT_FLAGS + 1];
         int w = 0;
@@ -2533,18 +3003,23 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
       bool knew = state->pool_order_known;
       if (!pool_ingest_line(state, type, data))
         log_message(L_DEBUG, state, "[HUB-SYNC] Malformed %c| record ignored\n", type);
-      else if (type == 'R' && (!knew || had != state->pool_order.gen)) {
-        state->pool_dial_at = 0; /* its turn, not a wait drawn before it */
-        if (state->pool_order.n == 0)
-          log_message(L_INFO, state,
-                      "[POOL] Server order from the hub: unplaced, no server has room under "
-                      "maxperhost (gen %08x)\n", state->pool_order.gen);
-        else
-        log_message(L_INFO, state,
-                    "[POOL] Server order from the hub: %d server%s, first %s, slot %d of %d (gen %08x)\n",
-                    state->pool_order.n, state->pool_order.n == 1 ? "" : "s",
-                    state->pool_order.ids[0], state->pool_order.slot + 1, state->pool_order.slots,
-                    state->pool_order.gen);
+      else if (type == 'R') {
+        saw_order = true;
+        if (!knew || had != state->pool_order.gen) {
+          state->pool_dial_at = 0; /* its turn, not a wait drawn before it */
+          order_new = true;        /* logged after the parse, with its U| */
+        }
+      }
+    } break;
+
+    case 'I': /* I|/U| (2.5.7 PL-2, HP-1): volatile, never saved (pool.c) */
+    case 'U': {
+      bool was_unplaced = state->pool_unplaced, was_known = state->pool_unplaced_known;
+      if (!pool_ingest_volatile(state, type, data))
+        log_message(L_DEBUG, state, "[HUB-SYNC] Malformed %c| record ignored\n", type);
+      else if (type == 'U') {
+        saw_unplaced = true;
+        unplaced_new = !was_known || was_unplaced != state->pool_unplaced;
       }
     } break;
 
@@ -2554,6 +3029,20 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
     }
 
     line = strtok_r(NULL, "\n", &saveptr);
+  }
+
+  /* An R| with no U| beside it: a 2.5.6 hub, which never says why. */
+  if (saw_order && !saw_unplaced) state->pool_unplaced_known = false;
+  if (order_new || (saw_order && unplaced_new && state->pool_order.n == 0)) {
+    if (state->pool_order.n == 0)
+      log_message(L_INFO, state, "[POOL] Server order from the hub: %s (gen %08x)\n",
+                  pool_order_empty_why(state), state->pool_order.gen);
+    else
+      log_message(L_INFO, state,
+                  "[POOL] Server order from the hub: %d server%s, first %s, slot %d of %d (gen %08x)\n",
+                  state->pool_order.n, state->pool_order.n == 1 ? "" : "s",
+                  state->pool_order.ids[0], state->pool_order.slot + 1, state->pool_order.slots,
+                  state->pool_order.gen);
   }
 
   if (has_trust_set) {
@@ -3031,11 +3520,6 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
     }
     break;
 
-  case CMD_PING:
-    if (!HIDEPINGPONG)
-      log_message(L_DEBUG, state, "[HUB] Received PING from hub\n");
-    break;
-
   case CMD_BOT_TREE:
     hub_client_process_tree(state, payload, payload_len);
     break;
@@ -3085,16 +3569,22 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
     memcpy(key, payload, (size_t)payload_len);
     key[payload_len] = '\0';
     unsigned char *raw = base64_decode(key, &dl);
+    /* Two entries can pin one key (the same hub as v4 and [v6]): any of them
+     * being the one we are on is "already there", else the first one. */
     int to = -1;
+    bool here = false;
     for (int i = 0; raw && dl == 32 && i < state->hub_count; i++)
-      if (state->hubs[i].ed_pub_set && CRYPTO_memcmp(state->hubs[i].ed_pub, raw, 32) == 0) to = i;
+      if (state->hubs[i].ed_pub_set && CRYPTO_memcmp(state->hubs[i].ed_pub, raw, 32) == 0) {
+        if (to < 0) to = i;
+        if (i == state->hub_dial_idx) here = true;
+      }
     if (raw) free(raw);
     if (to < 0) {
       /* never a hub this bot did not pin itself */
       log_message(L_INFO, state, "[HUB] Asked to move to a hub not in my list; staying\n");
       break;
     }
-    if (to == state->hub_dial_idx) break; /* already there */
+    if (here) break; /* already there */
     log_message(L_INFO, state, "[HUB] Moving to hub %s (bot move from the hub console)\n",
                 state->hubs[to].addr);
     state->hub_move_to = to + 1;
@@ -3129,10 +3619,6 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
 
   case CMD_CONFIG_DELTA:
     if (payload && payload_len > 0) hub_client_process_config_delta(state, payload, payload_len);
-    break;
-
-  case CMD_UPDATE_PUBKEY:
-    // Existing handler for hub-to-hub key updates (not used for bots)
     break;
 
   case CMD_BOT_KEY_UPDATE:
@@ -3216,6 +3702,17 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
   case CMD_UPGRADE_ABORT:
     if (payload && payload_len > 0) hub_client_handle_upgrade_abort(state, payload);
     break;
+
+  case CMD_REKEY_ACK: /* 2.5.7 (CM-4) */
+    if (payload && payload_len > 0) rekey_ack(state, payload);
+    break;
+
+  case CMD_FLOOD_CLEAR: /* 2.5.7 (BF-3): "<host|user name>" or "*" */
+    if (payload && payload_len > 0 && payload_len <= FLOOD_SRC_MAX) {
+      payload[payload_len] = '\0';
+      botflood_clear(state, payload);
+    }
+    break;
   }
 }
 
@@ -3224,10 +3721,7 @@ void hub_client_connect(bot_state_t *state) {
     if (time(NULL) - g_dial_started > HUB_DIAL_TIMEOUT) hub_dial_failed(state);
     return;
   }
-  if (state->hub_count == 0 || state->hub_fd != -1 || state->hub_connecting)
-    return;
-  // Safety: Ensure hub_count is positive before rand() % state->hub_count
-  if (state->hub_count <= 0)
+  if (state->hub_count <= 0 || state->hub_fd != -1 || state->hub_connecting)
     return;
   if (state->bot_uuid[0] == '\0') {
     log_message(L_INFO, state,
@@ -3283,9 +3777,6 @@ void hub_client_connect(bot_state_t *state) {
   time_t now = time(NULL);
   if (now - state->last_hub_connect_attempt < state->hub_retry_delay)
     return;
-  static volatile int lock = 0;
-  if (__sync_lock_test_and_set(&lock, 1))
-    return;
   state->last_hub_connect_attempt = now;
   state->hub_connecting = true;
   char hub_tmp[256];
@@ -3310,7 +3801,6 @@ void hub_client_connect(bot_state_t *state) {
       }
       state->hub_connecting = false;
       state->hub_retry_delay = (int)(soonest - now);
-      __sync_lock_release(&lock);
       return;
     }
     hub_idx = rand() % state->hub_count; /* none keyed: says so below */
@@ -3334,7 +3824,6 @@ void hub_client_connect(bot_state_t *state) {
                 "[HUB] Cannot connect to %s: no pinned pubkey. Re-add with "
                 "'+hub %s <pubkey>'.\n", hub_tmp, hub_tmp);
     state->hub_connecting = false;
-    __sync_lock_release(&lock);
     state->last_hub_connect_attempt = time(NULL) + 60;
     return;
   }
@@ -3344,7 +3833,6 @@ void hub_client_connect(bot_state_t *state) {
                 hub_tmp);
     state->hub_connecting = false;
     hub_attempt_failed(state);
-    __sync_lock_release(&lock);
     return;
   }
   *p = '\0';
@@ -3370,7 +3858,6 @@ void hub_client_connect(bot_state_t *state) {
                 host, gai_strerror(gai_err));
     state->hub_connecting = false;
     hub_attempt_failed(state);
-    __sync_lock_release(&lock);
     return;
   }
 
@@ -3378,13 +3865,17 @@ void hub_client_connect(bot_state_t *state) {
   hub_dial_free();
   g_dial_res = g_dial_ai = res;
   hub_dial_next(state);
-  __sync_lock_release(&lock);
 }
 
 /* The dial is up: back to a blocking socket (the frame writes stay whole,
  * the reads are MSG_DONTWAIT) and the handshake begins. */
 static void hub_dial_up(bot_state_t *state, int sockfd) {
   fcntl(sockfd, F_SETFL, g_dial_flags);
+  /* A hub that stops reading must not block send() for ever: a timed-out
+   * send comes back short or -1, and hub_seal_frame disconnects on that. */
+  struct timeval io_tv = {10, 0};
+  (void)setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv));
+  (void)setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv));
   hub_dial_free();
 
   state->hub_fd = sockfd;
@@ -3393,14 +3884,39 @@ static void hub_dial_up(bot_state_t *state, int sockfd) {
   auth_state = HUB_AUTH_NONE;
   usnprintf(state->current_hub, sizeof(state->current_hub), "%s", g_dial_hub);
 
-  int uuid_len = (int)strlen(state->bot_uuid);
-  uint32_t net_len = htonl((uint32_t)uuid_len);
-  unsigned char uuid_frame[4 + 36];
+  /* 2.5.7 (HC-1): uuid(36) || nonce(32), unless this hub dropped that frame
+   * (a 2.5.6 hub): then the bare uuid, the legacy frame.  The legacy try is
+   * spent here; a legacy link that works keeps the hub on it until a restart. */
+  hub_auth_nonce_wipe();
+  g_auth_answered = g_auth_closed = false;
+  int idx = state->hub_dial_idx;
+  hub_entry_t *he = (idx >= 0 && idx < state->hub_count && idx < MAX_HUBS)
+                        ? &state->hubs[idx] : NULL;
+  g_auth_v2 = !he || he->auth_mode == HUB_AUTHMODE_V2;
+  if (he && he->auth_mode == HUB_AUTHMODE_LEGACY_TRY)
+    he->auth_mode = HUB_AUTHMODE_V2;
+  int uuid_len = (int)strnlen(state->bot_uuid, sizeof(state->bot_uuid));
+  if (uuid_len != BOT_UUID_TEXT_LEN ||
+      (g_auth_v2 && RAND_bytes(g_auth_nonce, BOT_AUTH_NONCE_LEN) != 1)) {
+    log_message(L_INFO, state, "[HUB] Cannot start the handshake with %s (%s)\n",
+                state->current_hub, uuid_len != BOT_UUID_TEXT_LEN ? "bad bot uuid"
+                                                                 : "no random nonce");
+    state->hub_connecting = false;
+    hub_client_disconnect(state);
+    return;
+  }
+  int body_len = uuid_len + (g_auth_v2 ? BOT_AUTH_NONCE_LEN : 0);
+  uint32_t net_len = htonl((uint32_t)body_len);
+  unsigned char uuid_frame[4 + BOT_AUTH_V2_FRAME_LEN];
   memcpy(uuid_frame, &net_len, 4);
   memcpy(uuid_frame + 4, state->bot_uuid, (size_t)uuid_len);
-  if (send(state->hub_fd, uuid_frame, (size_t)(4 + uuid_len), 0) == 4 + uuid_len) {
+  if (g_auth_v2) memcpy(uuid_frame + 4 + uuid_len, g_auth_nonce, BOT_AUTH_NONCE_LEN);
+  ssize_t sent = send(state->hub_fd, uuid_frame, (size_t)(4 + body_len), 0);
+  secure_wipe(uuid_frame, sizeof(uuid_frame));
+  if (sent == 4 + body_len) {
     auth_state = HUB_AUTH_SENT_UUID;
-    log_message(L_INFO, state, "[HUB] Connected to %s.\n", state->current_hub);
+    log_message(L_INFO, state, "[HUB] Connected to %s%s.\n", state->current_hub,
+                g_auth_v2 ? "" : " (legacy handshake)");
   } else {
     hub_client_disconnect(state);
   }
@@ -3419,6 +3935,7 @@ void hub_client_process(bot_state_t *state) {
     hub_client_disconnect(state);
     return;
   }
+  bool eof = false;
   while (g_hub_rx_len < HUB_RX_CAP) {
     ssize_t n = recv(state->hub_fd, g_hub_rx + g_hub_rx_len, HUB_RX_CAP - g_hub_rx_len,
                      MSG_DONTWAIT);
@@ -3428,15 +3945,26 @@ void hub_client_process(bot_state_t *state) {
     }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && IO_WOULD_BLOCK(errno)) break;
-    hub_client_disconnect(state);
-    return;
+    eof = true; /* the hub closed (or reset) the link */
+    break;
   }
   /* Everything one read brings is handled under one send-queue hold, so the
    * MODE lines it causes (a batched election's CMD_CHAN_DOs) leave packed,
-   * several changes per line, instead of one each through the burst. */
+   * several changes per line, instead of one each through the burst.  On EOF
+   * every complete frame already read is handled first, then the link closes
+   * (review RHC-D3). */
+  unsigned gen = g_hub_rx_gen;
+  bool signed_before = auth_state == HUB_AUTH_SENT_SIGNATURE;
   sendq_hold(state);
   hub_rx_frames(state);
   sendq_release(state);
+  if (!eof || gen != g_hub_rx_gen) return;
+  /* A close with no partial frame left is "the hub closed it first".  It
+   * counts as a refusal only if the hub could have seen our answer: one
+   * signed while draining this very read was never delivered. */
+  if (g_hub_rx_len == 0 && (signed_before || auth_state != HUB_AUTH_SENT_SIGNATURE))
+    g_auth_closed = true;
+  hub_client_disconnect(state);
 }
 
 static void hub_rx_frames(bot_state_t *state) {
@@ -3473,13 +4001,18 @@ static void hub_rx_frames(bot_state_t *state) {
 static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
                              int packet_len) {
   if (!state->hub_authenticated) {
+    g_auth_answered = true;
     if (auth_state == HUB_AUTH_SENT_UUID) {
       /* v2 layout: challenge(32) || hub_eph_pub(32) || hub_sig(64)    (128 bytes)
        *
-       * hub_sig = Ed25519_sign(hub_ed_priv,
-       *   "irchub-hub-auth-v2|" || bot_uuid || "|" || challenge || eph_pub).
+       * hub_sig = Ed25519_sign(hub_ed_priv, transcript), transcript
+       *   2.5.7 (HC-1, our v2 frame): "irchub-hub-auth-v3|" || bot_uuid || "|"
+       *                               || challenge || eph_pub || nonce
+       *   legacy frame:               "irchub-hub-auth-v2|" || bot_uuid || "|"
+       *                               || challenge || eph_pub
        * Verified against state->hub_remote_ed_pub (required — bot refuses to
-       * connect if not set; see hub_client_connect precondition). */
+       * connect if not set; see hub_client_connect precondition).  A pinned
+       * hub whose signature does not cover our nonce fails: no downgrade. */
       if (packet_len != 128) {
         log_message(L_INFO, state,
                     "[HUB] Expected 128-byte v2 challenge, got %d bytes\n",
@@ -3496,7 +4029,7 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
         const unsigned char *hub_sig = packet_body + 64;
 
         size_t uuid_len = strlen(state->bot_uuid);
-        size_t tlen = strlen("irchub-hub-auth-v2|") + uuid_len + 1 + 32 + 32;
+        size_t tlen = 19 + uuid_len + 1 + 32 + 32 + (g_auth_v2 ? BOT_AUTH_NONCE_LEN : 0);
         unsigned char *transcript = malloc(tlen);
         if (!transcript) {
           free(packet_body);
@@ -3504,11 +4037,16 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
           return;
         }
         size_t off = 0;
-        memcpy(transcript + off, "irchub-hub-auth-v2|", 19); off += 19;
+        memcpy(transcript + off, g_auth_v2 ? "irchub-hub-auth-v3|" : "irchub-hub-auth-v2|", 19);
+        off += 19;
         memcpy(transcript + off, state->bot_uuid, uuid_len); off += uuid_len;
         transcript[off++] = '|';
         memcpy(transcript + off, challenge, 32);   off += 32;
         memcpy(transcript + off, hub_eph_pub, 32); off += 32;
+        if (g_auth_v2) {
+          memcpy(transcript + off, g_auth_nonce, BOT_AUTH_NONCE_LEN);
+          off += BOT_AUTH_NONCE_LEN;
+        }
 
         EVP_PKEY *pk = EVP_PKEY_new_raw_public_key(
             EVP_PKEY_ED25519, NULL, state->hub_remote_ed_pub, 32);
@@ -3525,8 +4063,9 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
 
         if (!sig_ok) {
           log_message(L_INFO, state,
-                      "[HUB] v2 hub signature INVALID — possible MITM. "
-                      "Disconnecting.\n");
+                      "[HUB] hub %s signature INVALID%s — possible MITM. "
+                      "Disconnecting.\n", state->current_hub,
+                      g_auth_v2 ? " (it does not cover our nonce)" : "");
           free(packet_body);
           hub_client_disconnect(state);
           return;
@@ -3546,8 +4085,9 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
       }
 
       // Derive session key from X25519 + HKDF before signing
+      const unsigned char *nonce = g_auth_v2 ? g_auth_nonce : NULL;
       unsigned char session_key[32];
-      if (!x25519_derive_session_key(state, hub_eph_pub, challenge, session_key)) {
+      if (!x25519_derive_session_key(state, hub_eph_pub, challenge, nonce, session_key)) {
         log_message(L_INFO, state, "[HUB] Failed to derive session key\n");
         free(packet_body);
         hub_client_disconnect(state);
@@ -3558,7 +4098,9 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
 
       // Sign the domain-separated challenge with Ed25519
       unsigned char sig[64];
-      if (!ed25519_sign_challenge(state, challenge, hub_eph_pub, sig)) {
+      bool signed_ok = ed25519_sign_challenge(state, challenge, hub_eph_pub, nonce, sig);
+      hub_auth_nonce_wipe(); /* key derived and answer signed: done with it */
+      if (!signed_ok) {
         log_message(L_INFO, state, "[HUB] Failed to sign challenge\n");
         free(packet_body);
         hub_client_disconnect(state);
@@ -3600,12 +4142,20 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
           auth_state = HUB_AUTH_COMPLETE;
           state->last_hub_activity = time(NULL);
           state->hub_connect_time = time(NULL);
-          state->hub_rounds_failed = 0;
           state->hub_tried = 0;
+          {
+            /* 2.5.7 (HC-1): a legacy link keeps the legacy frame for this
+             * hub until a restart. */
+            int ix = state->hub_dial_idx;
+            if (ix >= 0 && ix < state->hub_count && ix < MAX_HUBS)
+              state->hubs[ix].auth_mode = g_auth_v2 ? HUB_AUTHMODE_V2 : HUB_AUTHMODE_LEGACY;
+          }
+          state->hub_link_v2 = g_auth_v2; /* a 2.5.7 hub reads CMD_BOT_FLOOD (BF-3) */
           /* Phase 4: a new hub link — bump the persisted link-order counter
            * before the first presence carries it. */
           hub_client_link_ord_bump(state);
-          log_message(L_INFO, state, "[HUB] Authenticated (Curve25519 v2)!\n");
+          log_message(L_INFO, state, "[HUB] Authenticated (Curve25519 v2%s)!\n",
+                      g_auth_v2 ? ", bot nonce" : ", legacy handshake");
           /* Review 6: first frame on the link; a 2.5.1 hub ignores it. */
           hub_seal_frame(state, CMD_LINK_SEQ, "offer", 5);
           hub_client_push_config(state);
@@ -3617,6 +4167,8 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
           hub_client_report_upgrade_result(state);
           /* Activity reports held while the hub was unreachable. */
           hub_client_send_activity(state);
+          rekey_login_ok(state); /* 2.5.7 (CM-4): a pending rekey settles here */
+          botflood_report_all(state); /* BF-3: the hub's copy of our ignores */
           if (state->admin_delta_pending) {
             /* After the config push (so the hub already knows our v|).  LWW
              * on the hub: only records changed here since carry a newer
@@ -3666,7 +4218,7 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
       return;
     }
     if (seq) state->hub_link_rx_ctr++;
-    if (plain_len > 0) {
+    {
       unsigned char cmd = plain[0];
 
       if (cmd == CMD_LINK_SEQ) {
@@ -3682,6 +4234,12 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
           state->hub_link_rx_ctr = 0;
           log_message(L_DEBUG, state, "[HUB] Sequenced link framing on\n");
         }
+        secure_wipe(plain, (size_t)plain_len);
+        free(packet_body);
+        return;
+      } else if (hub_link_seq_overdue(state, time(NULL))) {
+        /* 2.5.7 (HC-5): any other frame past the deadline on an unsequenced
+         * link is not handled */
         secure_wipe(plain, (size_t)plain_len);
         free(packet_body);
         return;
@@ -3738,14 +4296,27 @@ static void hub_handle_frame(bot_state_t *state, unsigned char *packet_body,
              * 2026-10-25 L1) */
             secure_wipe(payload_buf, (size_t)payload_len + 1);
           }
+        } else if (plain_len == 5 && cmd == CMD_NET_HELD) {
+          /* Empty payload is the hold-lifted word; the generic path skips
+           * empty frames (review 2026-12-13 HC-4). */
+          uint32_t zl;
+          memcpy(&zl, &plain[1], 4);
+          if (ntohl(zl) == 0) {
+            char empty[1] = {0};
+            hub_handle_response(state, cmd, empty, 0);
+          }
         }
         secure_wipe(plain, (size_t)plain_len);
       }
-    } else {
-      free(packet_body);
-      hub_client_disconnect(state);
-      return;
     }
+  } else {
+    /* A post-auth frame too short to hold IV + tag + a command byte is a
+     * protocol violation: fail secure (review 2026-12-13 HC-11). */
+    log_message(L_INFO, state, "[HUB] Short frame from hub (len=%d): disconnecting\n",
+                packet_len);
+    free(packet_body);
+    hub_client_disconnect(state);
+    return;
   }
   free(packet_body);
 }

@@ -46,9 +46,30 @@ static void log_clean(char *s) {
     if (s[i - 1] != '\n' && s[i - 1] != '\r') break;
     s[i - 1] = '\0';
   }
-  for (char *p = s; *p != '\0'; p++)
-    if ((unsigned char)*p < 0x20 || *p == 0x7f)
-      *p = '?';
+  /* Also the UTF-8 forms that act on a terminal: C1 controls U+0080-U+009F
+   * (C2 80..9F: CSI is C2 9B, OSC is C2 9D) and the bidi controls U+200E/F,
+   * U+202A-E, U+2066-9 (E2 80 8E/8F, E2 80 AA..AE, E2 81 A6..A9), each to one
+   * '?' (review LG-1). */
+  char *w = s;
+  for (const unsigned char *p = (const unsigned char *)s; *p != '\0';) {
+    if (p[0] < 0x20 || p[0] == 0x7f) {
+      *w++ = '?';
+      p++;
+    } else if (p[0] == 0xC2 && p[1] >= 0x80 && p[1] <= 0x9F) {
+      *w++ = '?';
+      p += 2;
+    } else if (p[0] == 0xE2 && p[1] == 0x80 &&
+               (p[2] == 0x8E || p[2] == 0x8F || (p[2] >= 0xAA && p[2] <= 0xAE))) {
+      *w++ = '?';
+      p += 3;
+    } else if (p[0] == 0xE2 && p[1] == 0x81 && p[2] >= 0xA6 && p[2] <= 0xA9) {
+      *w++ = '?';
+      p += 3;
+    } else {
+      *w++ = (char)*p++;
+    }
+  }
+  *w = '\0';
 }
 
 /* One entry: `ring` goes to the in-memory ring (getlog), `file` -- the same
@@ -57,7 +78,10 @@ static void log_write(log_type_t flag, const bot_state_t *state, char *ring,
                       char *file) {
   char time_buf[32];
   time_t now = time(NULL);
-  strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", localtime(&now));
+  struct tm tmv;
+  if (!localtime_r(&now, &tmv) ||
+      strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &tmv) == 0)
+    usnprintf(time_buf, sizeof(time_buf), "?");
   log_clean(ring);
   if (file != ring) log_clean(file);
 
@@ -155,7 +179,9 @@ static void mask_line(const bot_state_t *state, const char *line, char *out, siz
   usnprintf(buf, sizeof(buf), "%s", line);
   char *tok[64];
   int n = 0;
-  for (char *p = buf; *p && n < 64;) {
+  const char *rest = NULL; /* what follows the 64th token, kept verbatim (LG-2) */
+  for (char *p = buf; *p;) {
+    if (n == 64) { rest = p; break; }
     while (*p == ' ') *p++ = '\0';
     if (!*p) break;
     tok[n++] = p;
@@ -214,6 +240,7 @@ static void mask_line(const bot_state_t *state, const char *line, char *out, siz
     if (w < 0) break;
     o += (size_t)w < cap - o ? (size_t)w : cap - o - 1;
   }
+  if (rest && o + 1 < cap) usnprintf(out + o, cap - o, "%s", rest);
   secure_wipe(buf, sizeof(buf));
 }
 

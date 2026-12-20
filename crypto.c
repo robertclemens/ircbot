@@ -1,3 +1,4 @@
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/bio.h>
@@ -15,8 +16,7 @@
 
 void secure_wipe(void *ptr, size_t len) {
     if (!ptr) return;
-    volatile unsigned char *p = ptr;
-    while (len--) *p++ = 0;
+    OPENSSL_cleanse(ptr, len);
 }
 
 /* After rename(tmp, path): fsync the directory that holds `path`, so the
@@ -85,6 +85,10 @@ int crypto_hkdf_sha256(const unsigned char *ikm, size_t ikm_len,
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
     if (!ctx) return -1;
     size_t outlen = out_len;
+    if (salt_len > INT_MAX || ikm_len > INT_MAX || info_len > INT_MAX) {
+        EVP_PKEY_CTX_free(ctx);
+        return -1;
+    }
     int ok = (EVP_PKEY_derive_init(ctx) == 1
            && EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha256()) == 1
            && EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, (int)salt_len) == 1
@@ -93,7 +97,7 @@ int crypto_hkdf_sha256(const unsigned char *ikm, size_t ikm_len,
            && EVP_PKEY_derive(ctx, out, &outlen) == 1
            && outlen == out_len);
     EVP_PKEY_CTX_free(ctx);
-    if (!ok) memset(out, 0, out_len);
+    if (!ok) secure_wipe(out, out_len);
     return ok ? 0 : -1;
 }
 
@@ -145,6 +149,7 @@ int crypto_aes_gcm_decrypt_aad(const unsigned char *input_buffer, int input_len,
                                 unsigned char *tag) {
     EVP_CIPHER_CTX *ctx = NULL;
     int len, plaintext_len;
+    size_t wrote = 0; /* bytes of unauthenticated output in plaintext */
     unsigned char iv[GCM_IV_LEN];
     if (input_len < GCM_IV_LEN) return -1;
     memcpy(iv, input_buffer, GCM_IV_LEN);
@@ -159,6 +164,7 @@ int crypto_aes_gcm_decrypt_aad(const unsigned char *input_buffer, int input_len,
         if (!EVP_DecryptUpdate(ctx, NULL, &dummy, aad, aad_len)) goto err;
     }
     if (!EVP_DecryptUpdate(ctx, plaintext, &len, ciphertext, ciphertext_len)) goto err;
+    wrote = (size_t)ciphertext_len;
     plaintext_len = len;
     if (!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, GCM_TAG_LEN, tag)) goto err;
     if (EVP_DecryptFinal_ex(ctx, plaintext + len, &len) <= 0) {
@@ -170,144 +176,44 @@ int crypto_aes_gcm_decrypt_aad(const unsigned char *input_buffer, int input_len,
     EVP_CIPHER_CTX_free(ctx);
     return plaintext_len;
 err:
+    /* every failure after the first output is wiped, as in
+     * crypto_aes_gcm_decrypt (review CR-1) */
+    if (wrote) secure_wipe(plaintext, wrote);
     if (ctx) EVP_CIPHER_CTX_free(ctx);
     return -1;
 }
 
+/* No-AAD forms: thin wrappers over the _aad versions, so there is one
+ * implementation and one wipe rule (CR-3). */
 int crypto_aes_gcm_encrypt(const unsigned char *plaintext, int plaintext_len,
                            const unsigned char *key, unsigned char *output_buffer,
                            unsigned char *tag) {
-    EVP_CIPHER_CTX *ctx = NULL;
-    int len;
-    int ciphertext_len;
-    unsigned char iv[GCM_IV_LEN];
-
-    if (RAND_bytes(iv, sizeof(iv)) != 1) {
-        return -1;
-    }
-
-    if (!(ctx = EVP_CIPHER_CTX_new())) {
-        return -1;
-    }
-
-    if (1 != EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL)) {
-        goto err;
-    }
-
-    if (1 != EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, GCM_IV_LEN, NULL)) {
-        goto err;
-    }
-
-    if (1 != EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv)) {
-        goto err;
-    }
-
-    memcpy(output_buffer, iv, GCM_IV_LEN);
-
-    unsigned char *cipher_ptr = output_buffer + GCM_IV_LEN;
-
-    if (1 != EVP_EncryptUpdate(ctx, cipher_ptr, &len, plaintext, plaintext_len)) {
-        goto err;
-    }
-    ciphertext_len = len;
-
-    if (1 != EVP_EncryptFinal_ex(ctx, cipher_ptr + len, &len)) {
-        goto err;
-    }
-    ciphertext_len += len;
-
-    if (1 != EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, GCM_TAG_LEN, tag)) {
-        goto err;
-    }
-
-    EVP_CIPHER_CTX_free(ctx);
-
-    return ciphertext_len + GCM_IV_LEN;
-
-err:
-    if (ctx) EVP_CIPHER_CTX_free(ctx);
-    return -1;
+    return crypto_aes_gcm_encrypt_aad(plaintext, plaintext_len, NULL, 0, key,
+                                      output_buffer, tag);
 }
 
 int crypto_aes_gcm_decrypt(const unsigned char *input_buffer, int input_len,
                            const unsigned char *key, unsigned char *plaintext,
                            unsigned char *tag) {
-    EVP_CIPHER_CTX *ctx = NULL;
-    int len;
-    int plaintext_len;
-    unsigned char iv[GCM_IV_LEN];
-
-    if (input_len < GCM_IV_LEN) {
-        return -1;
-    }
-
-    memcpy(iv, input_buffer, GCM_IV_LEN);
-
-    const unsigned char *ciphertext = input_buffer + GCM_IV_LEN;
-    int ciphertext_len = input_len - GCM_IV_LEN;
-
-    if (!(ctx = EVP_CIPHER_CTX_new())) {
-        return -1;
-    }
-
-    if (!EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL)) {
-        goto err;
-    }
-
-    if (!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, GCM_IV_LEN, NULL)) {
-        goto err;
-    }
-
-    if (!EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv)) {
-        goto err;
-    }
-
-    if (!EVP_DecryptUpdate(ctx, plaintext, &len, ciphertext, ciphertext_len)) {
-        goto err;
-    }
-    plaintext_len = len;
-
-    if (!EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, GCM_TAG_LEN, tag)) {
-        goto err;
-    }
-
-    if (EVP_DecryptFinal_ex(ctx, plaintext + len, &len) <= 0) {
-        goto err;
-    }
-    plaintext_len += len;
-
-    EVP_CIPHER_CTX_free(ctx);
-    return plaintext_len;
-
-err:
-    if (ctx) EVP_CIPHER_CTX_free(ctx);
-    if (ciphertext_len > 0)
-        secure_wipe(plaintext, (size_t)ciphertext_len);
-    return -1;
+    return crypto_aes_gcm_decrypt_aad(input_buffer, input_len, NULL, 0, key,
+                                      plaintext, tag);
 }
 
+/* Standard padded base64 with no newlines.  EVP_EncodeBlock into our own
+ * buffer: no BIO heap that would keep copies of a private key (CR-2); the
+ * caller wipes the result when it is secret. */
 char *base64_encode(const unsigned char *input, int length) {
-    BIO *bio, *b64;
-    BUF_MEM *bufferPtr;
-
-    b64 = BIO_new(BIO_f_base64());
-    bio = BIO_new(BIO_s_mem());
-    bio = BIO_push(b64, bio);
-
-    BIO_set_flags(bio, BIO_FLAGS_BASE64_NO_NL); // No newlines in the output
-    BIO_write(bio, input, length);
-    BIO_flush(bio);
-    BIO_get_mem_ptr(bio, &bufferPtr);
-
-    char *b64_text = (char *)malloc(bufferPtr->length + 1);
-    if (!b64_text) {
-        BIO_free_all(bio);
+    if (!input || length < 0 || length > INT_MAX / 2) return NULL;
+    size_t out_len = 4 * (((size_t)length + 2) / 3);
+    char *b64_text = (char *)malloc(out_len + 1);
+    if (!b64_text) return NULL;
+    int w = (int)EVP_EncodeBlock((unsigned char *)b64_text, input, length);
+    if (w < 0 || (size_t)w != out_len) {
+        secure_wipe(b64_text, out_len + 1);
+        free(b64_text);
         return NULL;
     }
-    memcpy(b64_text, bufferPtr->data, bufferPtr->length);
-    b64_text[bufferPtr->length] = '\0';
-
-    BIO_free_all(bio);
+    b64_text[out_len] = '\0';
     return b64_text;
 }
 
@@ -444,7 +350,7 @@ int crypto_seal(const unsigned char *s_x_priv, const unsigned char *s_x_pub,
                 const unsigned char *aad, size_t aad_len,
                 const unsigned char *pt, size_t pt_len,
                 unsigned char *out, size_t out_cap) {
-    if ((s_x_priv == NULL) != (s_x_pub == NULL)) return -1;
+    if ((s_x_priv == NULL) != (s_x_pub == NULL) || aad_len > INT_MAX) return -1;
     if (pt_len > SEAL_MAX_PLAINTEXT || out_cap < pt_len + SEAL_OVERHEAD) return -1;
 
     unsigned char eph_priv[32], eph_pub[32], ikm[64], key[32];
@@ -499,7 +405,8 @@ int crypto_open_rk(const unsigned char r_x_priv[32], const unsigned char r_x_pub
                    const unsigned char *frame, size_t frame_len,
                    unsigned char *pt_out, size_t pt_cap,
                    const char *rk_label, unsigned char rk_out[32]) {
-    if ((rk_label == NULL) != (rk_out == NULL) || (rk_label && !s_x_pub))
+    if ((rk_label == NULL) != (rk_out == NULL) || (rk_label && !s_x_pub) ||
+        aad_len > INT_MAX)
         return -1;
     if (frame_len < SEAL_OVERHEAD) return -1;
     size_t ct_len = frame_len - SEAL_OVERHEAD;
@@ -537,7 +444,7 @@ out:
 int crypto_reply_seal(const unsigned char key[32], const unsigned char *aad,
                       size_t aad_len, const unsigned char *pt, size_t pt_len,
                       unsigned char *out, size_t out_cap) {
-    if (pt_len > A2R_PT_MAX || out_cap < pt_len + A2R_OVERHEAD) return -1;
+    if (aad_len > INT_MAX || pt_len > A2R_PT_MAX || out_cap < pt_len + A2R_OVERHEAD) return -1;
     unsigned char tag[GCM_TAG_LEN];
     int n = crypto_aes_gcm_encrypt_aad(pt, (int)pt_len, aad, (int)aad_len, key,
                                        out, tag);
@@ -547,37 +454,46 @@ int crypto_reply_seal(const unsigned char key[32], const unsigned char *aad,
 }
 
 unsigned char *base64_decode(const char *input, int *out_len) {
-    BIO *b64, *bmem;
-    if (!input) {
-        *out_len = 0;
-        return NULL;
-    }
+    *out_len = 0;
+    if (!input) return NULL;
     size_t slen = strlen(input);
-    if (slen == 0 || slen > INT_MAX) {
-        *out_len = 0;
-        return NULL;
+    if (slen == 0 || slen > INT_MAX / 2) return NULL;
+
+    /* EVP_DecodeBlock into our own buffers (no BIO heap that keeps the
+     * decoded key, review CR-2).  Whitespace is skipped and missing padding
+     * restored, as the BIO decoder tolerated. */
+    char *clean = (char *)malloc(slen + 4);
+    if (!clean) return NULL;
+    size_t cn = 0;
+    bool has_pad = false;
+    for (size_t i = 0; i < slen; i++) {
+        char c = input[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') has_pad = true;
+        clean[cn++] = c;
     }
-    int len = (int)slen;
-    unsigned char *buffer = (unsigned char *)malloc(slen);
-    if (!buffer) {
-        *out_len = 0;
-        return NULL;
-    }
-    
-    memset(buffer, 0, slen);
-    b64 = BIO_new(BIO_f_base64());
-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
-    bmem = BIO_new_mem_buf(input, len);
-    bmem = BIO_push(b64, bmem);
-    
-    *out_len = BIO_read(bmem, buffer, len);
-    BIO_free_all(bmem);
-    
-    if (*out_len <= 0) {
+    if (cn == 0 || (cn % 4 == 1 && !has_pad)) goto fail_clean;
+    if (!has_pad)
+        while (cn % 4) clean[cn++] = '=';
+    if (cn % 4) goto fail_clean;
+    clean[cn] = '\0';
+    size_t pads = (size_t)(cn >= 1 && clean[cn - 1] == '=') + (size_t)(cn >= 2 && clean[cn - 2] == '=');
+
+    unsigned char *buffer = (unsigned char *)calloc(1, cn / 4 * 3 + 4);
+    if (!buffer) goto fail_clean;
+    int r = EVP_DecodeBlock(buffer, (const unsigned char *)clean, (int)cn);
+    secure_wipe(clean, cn);
+    free(clean);
+    if (r < 0 || (size_t)r < pads || (int)((size_t)r - pads) <= 0) {
+        secure_wipe(buffer, cn / 4 * 3 + 4);
         free(buffer);
-        *out_len = 0;
         return NULL;
     }
-    
+    *out_len = (int)((size_t)r - pads);
     return buffer;
+
+fail_clean:
+    secure_wipe(clean, slen + 4);
+    free(clean);
+    return NULL;
 }

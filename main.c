@@ -25,8 +25,9 @@
 #include "cli_fmt.h"
 
 void ssl_init_openssl(void) {
-  SSL_load_error_strings();
-  OpenSSL_add_ssl_algorithms();
+  /* OpenSSL 1.1+ loads its strings and algorithms itself; this makes the
+   * initialisation explicit (review 2026-12-13 MN-5). */
+  (void)OPENSSL_init_ssl(0, NULL);
 }
 
 /* Process hardening: keep secrets out of anything that lands on disk.
@@ -173,33 +174,48 @@ static void state_destroy(bot_state_t *state) {
   OPENSSL_cleanse(state->hub_session_key, sizeof(state->hub_session_key));
   OPENSSL_cleanse(state->hub_key_raw,     sizeof(state->hub_key_raw));
   munlock(state->hub_key_raw,             sizeof(state->hub_key_raw));
+  hub_client_rekey_clear(state); /* a pending rekey key (CM-4) */
   OPENSSL_cleanse(state->startup_password, MAX_PASS);
   munlock(state->startup_password,         MAX_PASS);
 }
 
-static void flush_stdin_if_needed(const char *buffer, size_t len) {
+/* Drop the rest of an over-long line; false when anything but its line end
+ * was left over (the line did not fit). */
+static bool flush_stdin_if_needed(const char *buffer, size_t len) {
+  bool fit = true;
   if (strlen(buffer) == len - 1 && strchr(buffer, '\n') == NULL) {
     int c;
     while ((c = getchar()) != '\n' && c != EOF)
-      ;
+      if (c != '\r')
+        fit = false;
   }
+  return fit;
 }
 
 static void get_password(const char *prompt, char *buffer, size_t len) {
   struct termios oldt, newt;
   printf("%s: ", prompt);
   fflush(stdout);
-  tcgetattr(STDIN_FILENO, &oldt);
-  newt = oldt;
-  newt.c_lflag &= ~(tcflag_t)ECHO;
-  tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+  /* A piped start (echo pw | ./ircbot) has no terminal: touch no termios
+   * state then (review MN-2) */
+  bool tty = tcgetattr(STDIN_FILENO, &oldt) == 0;
+  if (tty) {
+    newt = oldt;
+    newt.c_lflag &= ~(tcflag_t)ECHO;
+    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+  }
   if (fgets(buffer, (int)len, stdin) == NULL) {
     buffer[0] = '\0';
+  } else if (!flush_stdin_if_needed(buffer, len)) {
+    /* CF2-1: longer than any config password.  It fails exactly as a wrong
+     * one does, with no hint: a lone newline, which no password read here
+     * can ever be (line ends are stripped), never decrypts the config. */
+    OPENSSL_cleanse(buffer, len);
+    buffer[0] = '\n';
   } else {
-    flush_stdin_if_needed(buffer, len);
     buffer[strcspn(buffer, "\r\n")] = 0;
   }
-  tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+  if (tty) tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
   printf("\n");
 }
 
@@ -288,7 +304,10 @@ static bool passfile_create(const char *path, const char *password) {
     free(enc_buf);
     goto done;
   }
-  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  /* RMN-4: a leftover (or planted symlink) tmp is removed, then a new
+   * file made: O_EXCL never opens an existing one, O_NOFOLLOW never a link */
+  if (unlink(tmp) != 0 && errno != ENOENT) { perror("unlink"); free(enc_buf); goto done; }
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) { perror("open"); free(enc_buf); goto done; }
   if (fchmod(fd, 0600) != 0) { perror("fchmod"); close(fd); remove(tmp); free(enc_buf); goto done; }
 
@@ -323,29 +342,36 @@ static bool passfile_load(const char *path, char *out_pass, size_t out_len) {
   struct stat st;
   bool ok = false;
 
-  if (stat(path, &st) != 0) return false;
+  /* open first, then fstat the descriptor: no stat/open race (review
+   * 2026-12-13 MN-3) */
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
 
   if (st.st_uid != getuid()) {
     fprintf(stderr, "[WARN] %s: wrong owner, ignoring.\n", path);
+    close(fd);
     return false;
   }
   if ((st.st_mode & 0777) != 0600) {
     fprintf(stderr, "[WARN] %s: must be 0600, ignoring.\n", path);
+    close(fd);
     return false;
   }
 
   int min_size = SALT_SIZE + GCM_IV_LEN + 1 + GCM_TAG_LEN;
-  if (st.st_size < min_size) return false;
-
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) return false;
+  if (st.st_size < min_size || st.st_size > (1 << 20)) { close(fd); return false; }
 
   size_t total = (size_t)st.st_size;
   unsigned char *buf = malloc(total);
   if (!buf) { close(fd); return false; }
 
-  if (read(fd, buf, total) != (ssize_t)total) {
-    close(fd); free(buf); return false;
+  size_t got = 0;
+  while (got < total) {
+    ssize_t r = read(fd, buf + got, total - got);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) { close(fd); free(buf); return false; }
+    got += (size_t)r;
   }
   close(fd);
 
@@ -386,8 +412,10 @@ done:
 }
 
 /* Read a user's public key for the wizard: the pasted 88-char key, or a
- * path to their .public.b64.  Shows the fingerprint and asks to confirm. */
-static void wizard_read_pubkey(const char *who, char out[COMBINED_KEY_B64 + 1]) {
+ * path to their .public.b64.  Shows the fingerprint and asks to confirm.
+ * false: stdin ended (setup stops; the caller wipes its secrets and exits 1,
+ * RMN-8). */
+static bool wizard_read_pubkey(const char *who, char out[COMBINED_KEY_B64 + 1]) {
   for (;;) {
     char in[PATH_MAX];
     unsigned char raw[HUB_KEY_RAW_LEN];
@@ -395,7 +423,7 @@ static void wizard_read_pubkey(const char *who, char out[COMBINED_KEY_B64 + 1]) 
     cli_ask("public key", in, sizeof(in));
     if (feof(stdin)) {
       cli_err("no public key given: setup stopped");
-      exit(1);
+      return false;
     }
     if (in[0] == '\0') {
       cli_err("a public key is required: make one with 'utils/keygen %s' and give its "
@@ -431,7 +459,7 @@ static void wizard_read_pubkey(const char *who, char out[COMBINED_KEY_B64 + 1]) 
     char fp[KEY_FP_LEN + 1];
     crypto_key_fingerprint(raw, fp);
     cli_kv("fingerprint", "%s", fp);
-    if (cli_ask_yes("use this key?", true)) return;
+    if (cli_ask_yes("use this key?", true)) return true;
   }
 }
 
@@ -484,7 +512,9 @@ static const char *wizard_hub_key_label(const char *in, char *out, size_t cap) {
   return out;
 }
 
-static void run_config_wizard(void) {
+/* The exit code for -setup: 1 when stdin ends at the public key or the
+ * config cannot be written (RMN-3/RMN-8), else 0. */
+static int run_config_wizard(void) {
   bot_state_t state;
   char config_pass[MAX_PASS];
   char server_buf[MAX_BUFFER];
@@ -529,9 +559,14 @@ static void run_config_wizard(void) {
     cli_step(++step, "Config password");
     for (;;) {
       char confirm[MAX_PASS];
-      cli_ask_secret("password", config_pass, MAX_PASS);
-      cli_ask_secret("confirm", confirm, sizeof(confirm));
-      bool same = config_pass[0] && strcmp(config_pass, confirm) == 0;
+      /* CF2-1: a longer password is refused, never cut to fit */
+      if (!cli_ask_secret("password", config_pass, MAX_PASS)) {
+        OPENSSL_cleanse(config_pass, MAX_PASS);
+        cli_err("that password is too long (at most %d characters): pick another", MAX_PASS - 1);
+        continue;
+      }
+      bool cfit = cli_ask_secret("confirm", confirm, sizeof(confirm));
+      bool same = cfit && config_pass[0] && strcmp(config_pass, confirm) == 0;
       OPENSSL_cleanse(confirm, sizeof(confirm));
       if (same) {
         cli_ok("the passwords match");
@@ -550,7 +585,7 @@ static void run_config_wizard(void) {
       if (!crypto_generate_combined_keypair(priv64, pub64)) {
         cli_err("could not generate the bot's keypair");
         OPENSSL_cleanse(config_pass, MAX_PASS);
-        return;
+        return 0;
       }
       /* UUID v4 */
       unsigned char rnd[16];
@@ -558,7 +593,7 @@ static void run_config_wizard(void) {
         cli_err("RAND_bytes failed");
         secure_wipe(priv64, HUB_KEY_RAW_LEN);
         OPENSSL_cleanse(config_pass, MAX_PASS);
-        return;
+        return 0;
       }
       rnd[6] = (unsigned char)((rnd[6] & 0x0f) | 0x40);
       rnd[8] = (unsigned char)((rnd[8] & 0x3f) | 0x80);
@@ -577,7 +612,7 @@ static void run_config_wizard(void) {
         if (pub_b64)  free(pub_b64);
         secure_wipe(priv64, HUB_KEY_RAW_LEN);
         OPENSSL_cleanse(config_pass, MAX_PASS);
-        return;
+        return 0;
       }
       usnprintf(state.hub_key, sizeof(state.hub_key), "%s", priv_b64);
       memcpy(state.hub_key_raw, priv64, HUB_KEY_RAW_LEN);
@@ -609,6 +644,10 @@ static void run_config_wizard(void) {
                 "digits, those or '-'");
     }
     cli_ask("ident", state.user, sizeof(state.user));
+    /* An empty answer means "the nick": store it, so what the summary shows
+     * is what config_load later accepts. */
+    if (state.user[0] == '\0')
+      usnprintf(state.user, sizeof(state.user), "%s", state.target_nick);
     cli_ask("real name", state.gecos, sizeof(state.gecos));
     /* Optional: most bots dial out from the host's default address. */
     cli_note("A vhost is optional: a local IP address the bot dials IRC from "
@@ -750,14 +789,27 @@ static void run_config_wizard(void) {
                "own machine run 'utils/keygen %s' (or see 'help +admin' for an openssl "
                "recipe) and give its .public.b64 here.  The .private.b64 stays with the "
                "admin (chmod 600) for their IRC script.", admin_name);
-      wizard_read_pubkey(admin_name, admin_pub);
+      if (!wizard_read_pubkey(admin_name, admin_pub)) {
+        OPENSSL_cleanse(config_pass, MAX_PASS);
+        secure_wipe(admin_masks, sizeof(admin_masks));
+        secure_wipe(hub_keys, sizeof(hub_keys));
+        state_destroy(&state);
+        config_key_forget();
+        return 1;
+      }
       cli_note("Usermasks the admin is known by (e.g. nick!*@*.example.com); an empty "
                "line ends the list, at least one.");
       while (admin_mask_count < WIZARD_MAX_MASKS) {
-        char tmp_mask[MAX_MASK_LEN] = {0};
+        /* Read past the record cap so a clipped answer still fails it. */
+        char tmp_mask[MAX_MASK_LEN + 4] = {0};
         char label[24];
         usnprintf(label, sizeof(label), "usermask %d", admin_mask_count + 1);
         cli_ask(label, tmp_mask, sizeof(tmp_mask));
+        char escaped[MAX_MASK_LEN];
+        if (!field_escape(tmp_mask, escaped, sizeof(escaped))) {
+          cli_err("usermask too long");
+          continue;
+        }
         if (feof(stdin)) break;
         if (tmp_mask[0] == '\0') {
           if (admin_mask_count == 0) { cli_err("at least one usermask"); continue; }
@@ -792,7 +844,7 @@ static void run_config_wizard(void) {
     else
       cli_skv("mode", "standalone");
     cli_skv("nick", "%s", state.target_nick);
-    cli_skv("ident", "%s", state.user[0] ? state.user : "(the nick)");
+    cli_skv("ident", "%s", state.user);
     cli_skv("real name", "%s", state.gecos[0] ? state.gecos : "(none)");
     cli_skv("vhost", "%s", state.vhost[0] ? state.vhost : "(none)");
     if (hub_managed) {
@@ -850,7 +902,7 @@ static void run_config_wizard(void) {
       OPENSSL_cleanse(config_pass, MAX_PASS);
       state_destroy(&state);
       config_key_forget();
-      return;
+      return 0;
     }
     rnd[6]=(unsigned char)((rnd[6]&0x0f)|0x40); rnd[8]=(unsigned char)((rnd[8]&0x3f)|0x80);
     char new_uuid[37];
@@ -895,8 +947,15 @@ static void run_config_wizard(void) {
     }
   }
 
-  config_write(&state, config_pass);
+  bool wrote = config_write(&state, config_pass);
   OPENSSL_cleanse(config_pass, MAX_PASS);
+  if (!wrote) {
+    /* RMN-3: never "wrote" a config that is not there */
+    cli_err("could not write %s: setup stopped", CONFIG_FILE);
+    state_destroy(&state);
+    config_key_forget();
+    return 1;
+  }
   printf("\n");
   cli_ok("wrote %s", CONFIG_FILE);
   cli_kv("next", "./ircbot -p, then ./ircbot");
@@ -912,6 +971,7 @@ static void run_config_wizard(void) {
    * material. */
   state_destroy(&state);
   config_key_forget();
+  return 0;
 }
 
 static int run_selftest(void) {
@@ -1052,8 +1112,7 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "Error: Config file '%s' already exists.\n", CONFIG_FILE);
       return 1;
     }
-    run_config_wizard();
-    return 0;
+    return run_config_wizard();
   }
 
   if (do_passfile) {
@@ -1062,17 +1121,25 @@ int main(int argc, char *argv[]) {
     cli_note("%s holds the config password, bound to this machine, so the bot starts "
              "without typing it.", PASS_FILE);
     printf("\n");
-    do {
-      cli_ask_secret("password", pass1, sizeof(pass1));
+    for (;;) {
+      if (!cli_ask_secret("password", pass1, sizeof(pass1))) {
+        /* CF2-1: no config password is longer, so this one cannot be it */
+        OPENSSL_cleanse(pass1, sizeof(pass1));
+        cli_err("that password is too long (at most %d characters)", MAX_PASS - 1);
+        continue;
+      }
       if (!pass1[0]) {
         cli_err("the password cannot be empty");
         OPENSSL_cleanse(pass1, sizeof(pass1));
         OPENSSL_cleanse(pass2, sizeof(pass2));
         return 1;
       }
-      cli_ask_secret("confirm", pass2, sizeof(pass2));
-      if (strcmp(pass1, pass2) != 0) cli_err("the passwords do not match: again");
-    } while (strcmp(pass1, pass2) != 0);
+      bool fit = cli_ask_secret("confirm", pass2, sizeof(pass2));
+      if (fit && strcmp(pass1, pass2) == 0) break;
+      cli_err("the passwords do not match: again");
+      OPENSSL_cleanse(pass1, sizeof(pass1));
+      OPENSSL_cleanse(pass2, sizeof(pass2));
+    }
 
     bool ok = passfile_create(PASS_FILE, pass1);
     OPENSSL_cleanse(pass1, sizeof(pass1));
@@ -1120,8 +1187,15 @@ int main(int argc, char *argv[]) {
 
   ssl_init_openssl();
 
-  int pid_fd = open(PID_FILE, O_CREAT | O_RDWR, 0600);
+  /* RMN-5: never through a symlink, and only a regular file is locked and
+   * truncated */
+  int pid_fd = open(PID_FILE, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
   if (pid_fd == -1) {
+    return pass_exit(startup_password, 1);
+  }
+  struct stat pid_st;
+  if (fstat(pid_fd, &pid_st) != 0 || !S_ISREG(pid_st.st_mode)) {
+    close(pid_fd);
     return pass_exit(startup_password, 1);
   }
   if (flock(pid_fd, LOCK_EX | LOCK_NB) == -1) {

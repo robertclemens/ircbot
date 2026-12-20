@@ -30,6 +30,21 @@ static int split_fields(const char *s, const char **f, size_t *fl, int max) {
   return n;
 }
 
+/* One strict stamp parser for replicated records (review 2026-12-13 CG-7,
+ * HC-14): digits only (a trailing CR/LF is tolerated), at most 18 of them so it
+ * cannot overflow, and so never negative.  Anything else is refused. */
+bool stamp_parse(const char *s, size_t len, long long *out) {
+  while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) len--;
+  if (len == 0 || len > 18) return false;
+  long long v = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (s[i] < '0' || s[i] > '9') return false;
+    v = v * 10 + (s[i] - '0');
+  }
+  *out = v;
+  return true;
+}
+
 static bool is_uuid_field(const char *s, size_t len) {
   if (len != 36) return false;
   for (size_t i = 0; i < 36; i++) {
@@ -74,8 +89,10 @@ bool config_parse_user_line(const char *data, user_line_t *out) {
     out->has_pubkey = true;
   }
   out->is_active = (fl[3] == 3 && strncmp(f[3], "add", 3) == 0);
-  out->last_seen = (time_t)strtoll(f[4], NULL, 10);
-  out->timestamp = (time_t)strtoll(f[5], NULL, 10);
+  long long ls, ts;
+  if (!stamp_parse(f[4], fl[4], &ls) || !stamp_parse(f[5], fl[5], &ts)) return false;
+  out->last_seen = (time_t)ls;
+  out->timestamp = (time_t)ts;
   return true;
 }
 
@@ -99,18 +116,26 @@ bool config_parse_bot_line(const char *data, trusted_bot_t *out) {
   if (nf < 4 || fl[0] == 0 || fl[0] >= sizeof(out->mask)) return false;
   memcpy(out->mask, f[0], fl[0]);
   field_unescape_inplace(out->mask);
-  if (fl[1] >= sizeof(out->uuid)) return false;
+  /* A bot row is a uuid (or the empty uuid of a standalone mask) and, when a
+   * key is present, a valid one -- as the user line does (CG-6). */
+  if (fl[1] != 0 && !is_uuid_field(f[1], fl[1])) return false;
   memcpy(out->uuid, f[1], fl[1]);
   char b64[COMBINED_KEY_B64 + 1];
-  if (fl[2] > 0 && field_pubkey(f[2], fl[2], b64))
+  if (fl[2] > 0) {
+    if (!field_pubkey(f[2], fl[2], b64)) return false;
     out->has_pub = crypto_pubkey_b64_decode(b64, out->pub);
-  out->ts = (time_t)strtoll(f[3], NULL, 10);
+    if (!out->has_pub) return false;
+  }
+  long long ts;
+  if (!stamp_parse(f[3], fl[3], &ts)) return false;
+  out->ts = (time_t)ts;
   return true;
 }
 
 /* Serialize one trusted bot as a full "b|...\n" line (new format). */
 int config_format_bot_line(const trusted_bot_t *tb, char *buf, size_t len) {
   char *pb = tb->has_pub ? base64_encode(tb->pub, HUB_KEY_RAW_LEN) : NULL;
+  if (tb->has_pub && !pb) return -1; /* OOM: never write the row keyless */
   int n = usnprintf(buf, len, "b|%s|%s|%s|%lld\n", field_esc_tmp(tb->mask), tb->uuid,
                    pb ? pb : "", (long long)tb->ts);
   free(pb);
@@ -119,8 +144,10 @@ int config_format_bot_line(const trusted_bot_t *tb, char *buf, size_t len) {
 
 static void gen_uuid_v4(char out[37]) {
   unsigned char r[16];
-  if (RAND_bytes(r, sizeof(r)) != 1)
+  if (RAND_bytes(r, sizeof(r)) != 1) {
+    errno = 0; /* an OpenSSL failure, not a syscall */
     handle_fatal_error("RAND_bytes failed generating a UUID");
+  }
   r[6] = (unsigned char)((r[6] & 0x0f) | 0x40);
   r[8] = (unsigned char)((r[8] & 0x3f) | 0x80);
   usnprintf(out, 37,
@@ -438,8 +465,30 @@ bool config_load(bot_state_t *state, const char *password,
        * users load first in this file, records of a user that never loads
        * go with access_prune below */
       if (line[0] == 'u' && (line[1] == 'f' || line[1] == 'c') && line[2] == '|') {
-        if (!access_ingest(state, line[1], line + 3, false, NULL))
+        if (!access_ingest(state, line[1], line + 3, NULL))
           log_message(L_INFO, state, "[CFG] Ignoring invalid %.2s| line\n", line);
+        line = strtok_r(NULL, "\n", &saveptr1);
+        continue;
+      }
+
+
+      /* kn|<b64>: a rekey the hub has not confirmed (2.5.7, CM-4).  A 2.5.6
+       * bot skips the line and its rewrite drops it. */
+      if (line[0] == 'k' && line[1] == 'n' && line[2] == '|') {
+        int dec_len = 0;
+        unsigned char *dec = base64_decode(line + 3, &dec_len);
+        if (dec && dec_len == HUB_KEY_RAW_LEN && strlen(line + 3) < sizeof(state->hub_key_pending)) {
+          usnprintf(state->hub_key_pending, sizeof(state->hub_key_pending), "%s", line + 3);
+          memcpy(state->hub_key_pending_raw, dec, HUB_KEY_RAW_LEN);
+          if (!hub_client_rekey_pub_set(state))
+            hub_client_rekey_clear(state);
+        } else {
+          log_message(L_INFO, state, "[CFG] Ignoring invalid kn| line\n");
+        }
+        if (dec) {
+          if (dec_len > 0) secure_wipe(dec, (size_t)dec_len);
+          free(dec);
+        }
         line = strtok_r(NULL, "\n", &saveptr1);
         continue;
       }
@@ -466,6 +515,18 @@ bool config_load(bot_state_t *state, const char *password,
 
       case 's': // Server (bot-specific): the local list (servers_rebuild dials it)
         if (state->local_server_count < MAX_SERVERS) {
+          /* must parse as host[:port], and an entry already listed (same
+           * host and port) is not added twice (review IC-5, PL-3) */
+          char hh[POOL_HOST_MAX + 1];
+          int hp = 0;
+          bool dup = false;
+          if (!pool_hostport_parse(data, hh, sizeof(hh), &hp)) {
+            log_message(L_INFO, state, "[CFG] Ignoring invalid s| server entry\n");
+            break;
+          }
+          for (int si = 0; si < state->local_server_count; si++)
+            if (pool_local_same(state->local_servers[si], data)) dup = true;
+          if (dup) break;
           char *d = strdup(data);
           if (d) state->local_servers[state->local_server_count++] = d;
         }
@@ -485,8 +546,16 @@ bool config_load(bot_state_t *state, const char *password,
       case 'c': // Channel (global, with timestamp)
       {
         char chan[MAX_CHAN], chan_key[MAX_KEY], op[16];
+        op[0] = '\0'; /* never read indeterminate when a scan stops early (CG-3) */
+        chan_key[0] = '\0';
         long long ts_ll = 0;
         time_t ts = 0;
+
+        /* a name field over the scan width would read as a broken line */
+        if (strcspn(data, "|") >= MAX_CHAN) {
+          log_message(L_INFO, state, "[CFG] Ignoring a c| line with an over-long name\n");
+          break;
+        }
 
         // Parse: channel|key|add/del|timestamp
         int parsed =
@@ -500,7 +569,12 @@ bool config_load(bot_state_t *state, const char *password,
         ts = (time_t)ts_ll;
         field_unescape_inplace(chan);
 
-        if (parsed >= 2) { // Need at least chan, op (key can be empty)
+        if (parsed >= 2 && !chan_key_valid(chan_key)) {
+          /* the one key check (review 2026-12-13 CG-2) */
+          log_message(L_INFO, state, "[CFG] Ignoring a c| line with an invalid key\n");
+          parsed = 0;
+        }
+        if (parsed >= 2 && op[0]) { // Need at least chan, op (key can be empty)
           // If fallback matched 3 items (chan, op, ts) or first matched 4
           // (chan,key,op,ts) Actually fallback matches 3 items. First matches 4
           // items. Adjust logic:
@@ -508,13 +582,13 @@ bool config_load(bot_state_t *state, const char *password,
           /* Channel names match regardless of ASCII case (D39): a file that
            * holds both "#Chan" and "#chan" merges into one entry, the newest
            * stamp winning (the first writer's spelling is kept). */
-          bool is_add = (strcmp(op, "del") != 0);
+          bool is_add = (strcmp(op, "add") == 0); /* as the hub path does (CG-2) */
           time_t eff_ts = (ts > 0) ? ts : time(NULL);
           chan_t *c = channel_find(state, chan);
           if (c) {
             /* timestamp 0 = a C| line got here first (held unmanaged) */
             if (c->timestamp == 0 ||
-                lww_accepts(eff_ts, is_add, c->timestamp, c->is_managed)) {
+                lww_accepts_ckey(eff_ts, is_add, chan_key, c->timestamp, c->is_managed, c->ckey)) {
               usnprintf(c->ckey, MAX_KEY, "%s", chan_key);
               c->is_managed = is_add;
               c->timestamp = eff_ts;
@@ -532,9 +606,7 @@ bool config_load(bot_state_t *state, const char *password,
             c->timestamp = eff_ts;
             chan_key_refresh(c);
 
-            if (strlen(chan_key) > 0)
-              state->chan_count++;
-
+            // channel_add already counted this channel
             // Don't join deleted channels
             if (!c->is_managed) {
               c->status = C_OUT;
@@ -547,6 +619,11 @@ bool config_load(bot_state_t *state, const char *password,
       {
         const char *f[5] = {0};
         size_t fl[5] = {0};
+        if (split_fields(data, f, fl, 5) >= 5 && is_uuid_field(f[0], fl[0]) &&
+            fl[1] >= MAX_MASK_LEN) {
+          log_message(L_INFO, state, "[CFG] Ignoring an m| line with an over-long mask\n");
+          break;
+        }
         if (split_fields(data, f, fl, 5) < 5 || !is_uuid_field(f[0], fl[0]) ||
             fl[1] == 0 || fl[1] >= MAX_MASK_LEN ||
             state->mask_record_count >= MAX_USER_MASKS)
@@ -556,9 +633,14 @@ bool config_load(bot_state_t *state, const char *password,
         memcpy(m->uuid, f[0], 36);
         memcpy(m->mask, f[1], fl[1]);
         field_unescape_inplace(m->mask);
+        long long lu, mts;
+        if (!stamp_parse(f[3], fl[3], &lu) || !stamp_parse(f[4], fl[4], &mts)) {
+          state->mask_record_count--;
+          break;
+        }
         m->is_active = (fl[2] == 3 && strncmp(f[2], "add", 3) == 0);
-        m->last_used = (time_t)strtoll(f[3], NULL, 10);
-        m->timestamp = (time_t)strtoll(f[4], NULL, 10);
+        m->last_used = (time_t)lu;
+        m->timestamp = (time_t)mts;
       } break;
 
       case 'o': // Oper record  } config_parse_user_line
@@ -835,21 +917,28 @@ bool config_load(bot_state_t *state, const char *password,
 static unsigned long g_config_saves = 0;
 unsigned long config_saves(void) { return g_config_saves; }
 
-static void config_write_file(const bot_state_t *state, const char *password) {
-  if (state->retired) return;   /* wiped on the hub's order: stays gone */
-  if (strlen(password) >= MAX_PASS)
-    return;
+/* A record that will not format: say which one (type + channel name or mask,
+ * never a key) before the save is refused (review RCC-1). */
+static void cfg_bad_record(const bot_state_t *state, const char *kind,
+                           const char *what) {
+  log_message(L_INFO, state,
+              "[CFG] Error: cannot write the %s| record for %s (too long); "
+              "config NOT saved\n", kind, what);
+}
 
-  /* Heap, sized to the load limit: the serialized config holds the k| private
-   * key, so it is wiped before free, and a config that does not fit is not
+static bool config_write_file(const bot_state_t *state, const char *password) {
+  if (state->retired) return false;   /* wiped on the hub's order: stays gone */
+  if (strlen(password) >= MAX_PASS)
+    return false;
+
+  /* One static buffer, sized to the load limit and reused by every write
+   * (no 1 MB allocation per save): the serialized config holds the k| private
+   * key, so it is wiped on every exit, and a config that does not fit is not
    * written at all (a truncated write would silently drop records — keep the
-   * old file instead). */
+   * old file instead).  The bot is single-threaded here. */
+  static char plaintext_buf[MAX_CONFIG_SIZE];
   const int cap = MAX_CONFIG_SIZE;
-  char *plaintext_overrides = calloc(1, (size_t)cap);
-  if (!plaintext_overrides) {
-    fprintf(stderr, "[CFG] Out of memory serializing config; not written.\n");
-    return;
-  }
+  char *plaintext_overrides = plaintext_buf;
   int offset = 0;
   int remaining = cap;
   int written;
@@ -870,7 +959,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
   CFG_WRITE("cv|%s|%s|%s\n", CFG_PRODUCT, BOT_VERSION, CFG_MIN_READER);
   CFG_WRITE("n|%s\n", field_esc_tmp(state->target_nick));
 
-  for (int i = 0; i < state->local_server_count; i++)
+  for (int i = 0; i < state->local_server_count && !overflow; i++)
     CFG_WRITE("s|%s\n", state->local_servers[i]);
   if (state->pool_migrated) CFG_WRITE("P|1\n");
   {
@@ -880,7 +969,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
     else if (pn > 0) CFG_WRITE("%s", pl);
   }
 
-  for (chan_t *c = state->chanlist; c != NULL; c = c->next) {
+  for (chan_t *c = state->chanlist; c != NULL && !overflow; c = c->next) {
     /* A channel known only from its C| line (no c| yet) has no record of
      * its own to write. */
     if (c->timestamp == 0 && !c->is_managed)
@@ -889,8 +978,8 @@ static void config_write_file(const bot_state_t *state, const char *password) {
               field_esc_tmp(c->name), c->ckey, c->is_managed ? "add" : "del", (long long)c->timestamp);
   }
   /* K|: what this bot saw on IRC, after every c| it needs at load. */
-  for (chan_t *c = state->chanlist; c != NULL; c = c->next) {
-    char ll[MAX_CHAN + MAX_KEY + 48];
+  for (chan_t *c = state->chanlist; c != NULL && !overflow; c = c->next) {
+    char ll[CHAN_K_LINE_MAX];
     if (c->is_managed && c->l_ts > 0 && chan_format_l(c, ll, sizeof(ll)) > 0)
       CFG_WRITE("%s", ll);
     secure_wipe(ll, sizeof(ll));
@@ -898,34 +987,42 @@ static void config_write_file(const bot_state_t *state, const char *password) {
 
   /* modes.md records: per-channel settings, network defaults, bans.  Raw
    * settings text goes back out unchanged, unknown names included. */
-  for (chan_t *c = state->chanlist; c != NULL; c = c->next) {
+  for (chan_t *c = state->chanlist; c != NULL && !overflow; c = c->next) {
     char cl[C_LINE_MAX + 2];
     int cn = chancfg_format_c_line(c, cl, sizeof(cl));
-    if (cn < 0) { overflow = true; break; }
+    if (cn < 0) { cfg_bad_record(state, "C", c->name); overflow = true; break; }
     if (cn > 0) CFG_WRITE("%s", cl);
   }
   {
     char dl[D_LINE_MAX + 2];
     int dn = chancfg_format_d_line(state, dl, sizeof(dl));
-    if (dn < 0) overflow = true;
+    if (dn < 0) { cfg_bad_record(state, "D", "network defaults"); overflow = true; }
     else if (dn > 0) CFG_WRITE("%s", dl);
   }
-  for (int i = 0; i < state->cfg_ban_count; i++) {
+  for (int i = 0; i < state->cfg_ban_count && !overflow; i++) {
     char bl[B_LINE_MAX + 2];
     int bn = chancfg_format_b_line(&state->cfg_bans[i], bl, sizeof(bl));
-    if (bn <= 0) { overflow = true; break; }
+    if (bn <= 0) {
+      cfg_bad_record(state, "B", state->cfg_bans[i].mask);
+      overflow = true;
+      break;
+    }
     CFG_WRITE("%s", bl);
   }
 
-  for (int i = 0; i < state->user_record_count; i++) {
+  for (int i = 0; i < state->user_record_count && !overflow; i++) {
     char uline[CFG_USER_LINE_MAX];
     int ul = config_format_user_line(&state->user_records[i], uline,
                                      sizeof(uline));
-    if (ul <= 0 || ul >= (int)sizeof(uline)) { overflow = true; break; }
+    if (ul <= 0 || ul >= (int)sizeof(uline)) {
+      cfg_bad_record(state, "a/o", state->user_records[i].name);
+      overflow = true;
+      break;
+    }
     CFG_WRITE("%s", uline);
   }
 
-  for (int i = 0; i < state->mask_record_count; i++) {
+  for (int i = 0; i < state->mask_record_count && !overflow; i++) {
     const mask_record_t *m = &state->mask_records[i];
     CFG_WRITE("m|%s|%s|%s|%lld|%lld\n",
               m->uuid, field_esc_tmp(m->mask), m->is_active ? "add" : "del",
@@ -936,21 +1033,33 @@ static void config_write_file(const bot_state_t *state, const char *password) {
   for (int i = 0; i < state->uflag_record_count && !overflow; i++) {
     char l[CFG_UF_LINE_MAX];
     int w = access_format_uflag(&state->uflag_records[i], l, sizeof(l));
-    if (w <= 0 || w >= (int)sizeof(l)) { overflow = true; break; }
+    if (w <= 0 || w >= (int)sizeof(l)) {
+      cfg_bad_record(state, "uf", state->uflag_records[i].uuid);
+      overflow = true;
+      break;
+    }
     CFG_WRITE("%s", l);
   }
   for (int i = 0; i < state->uchan_record_count && !overflow; i++) {
     char l[CFG_UC_LINE_MAX];
     int w = access_format_uchan(&state->uchan_records[i], l, sizeof(l));
-    if (w <= 0 || w >= (int)sizeof(l)) { overflow = true; break; }
+    if (w <= 0 || w >= (int)sizeof(l)) {
+      cfg_bad_record(state, "uc", state->uchan_records[i].chan);
+      overflow = true;
+      break;
+    }
     CFG_WRITE("%s", l);
   }
 
-  for (int i = 0; i < state->trusted_bot_count; i++) {
+  for (int i = 0; i < state->trusted_bot_count && !overflow; i++) {
     char bline[CFG_BLINE_MAX];
     int bl = config_format_bot_line(&state->trusted_bots[i], bline,
                                     sizeof(bline));
-    if (bl <= 0 || bl >= (int)sizeof(bline)) { overflow = true; break; }
+    if (bl <= 0 || bl >= (int)sizeof(bline)) {
+      cfg_bad_record(state, "b", state->trusted_bots[i].mask);
+      overflow = true;
+      break;
+    }
     CFG_WRITE("%s", bline);
   }
 
@@ -969,7 +1078,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
   /* Per-hub entries: h|<host:port>[|<pinned-pubkey-b64>]. The key is written
    * as the 88-char public key when the bot was given it, else as the 44-char
    * Ed25519 half (a line saved that way stays so until the hub is re-added). */
-  for (int i = 0; i < state->hub_count; i++) {
+  for (int i = 0; i < state->hub_count && !overflow; i++) {
     if (state->hubs[i].ed_pub_set) {
       char *pb = state->hubs[i].pub64_set
                      ? base64_encode(state->hubs[i].pub64, HUB_KEY_RAW_LEN)
@@ -987,6 +1096,8 @@ static void config_write_file(const bot_state_t *state, const char *password) {
 
   if (state->hub_key[0] != '\0')
     CFG_WRITE("k|%s\n", state->hub_key);
+  if (state->hub_key_pending[0] != '\0')
+    CFG_WRITE("kn|%s\n", state->hub_key_pending);
 
   if (state->bot_uuid[0] != '\0')
     CFG_WRITE("i|%s\n", state->bot_uuid);
@@ -1008,14 +1119,14 @@ static void config_write_file(const bot_state_t *state, const char *password) {
     fprintf(stderr, "[CFG] Config exceeds %d bytes; NOT written (old config "
                     "kept).\n", cap);
     secure_wipe(plaintext_overrides, (size_t)cap);
-    free(plaintext_overrides);
-    return;
+    return false;
   }
 
   if (offset == 0) {
-    free(plaintext_overrides);
-    remove(CONFIG_FILE);
-    return;
+    /* Never reached (the cv| line is always written); if a refactor ever lets
+     * it, keep the old file rather than delete it (review 2026-12-13 CG-5). */
+    secure_wipe(plaintext_overrides, (size_t)cap);
+    return false;
   }
 
   unsigned char salt[SALT_SIZE];
@@ -1035,8 +1146,7 @@ static void config_write_file(const bot_state_t *state, const char *password) {
     fprintf(stderr, "[CFG] RNG/KDF failure; aborting config write.\n");
     secure_wipe(key, sizeof(key));
     secure_wipe(plaintext_overrides, (size_t)cap);
-    free(plaintext_overrides);
-    return;
+    return false;
   }
 
   unsigned char tag[GCM_TAG_LEN];
@@ -1059,24 +1169,26 @@ static void config_write_file(const bot_state_t *state, const char *password) {
   if (ctx) EVP_CIPHER_CTX_free(ctx);
   secure_wipe(key, sizeof(key));
   secure_wipe(plaintext_overrides, (size_t)cap);
-  free(plaintext_overrides);
   if (!enc_ok) {
     free(ciphertext);
-    return;
+    return false;
   }
   ciphertext_len += len;
 
   char temp_file[256];
   usnprintf(temp_file, sizeof(temp_file), "%s.tmp", CONFIG_FILE);
 
-  int tmp_fd = open(temp_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  /* A leftover or planted tmp must neither keep its own mode nor be followed:
+   * unlink it (never follows) and create it fresh, 0600 (review CG-4). */
+  (void)unlink(temp_file);
+  int tmp_fd = open(temp_file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   FILE *out_file = (tmp_fd >= 0) ? fdopen(tmp_fd, "wb") : NULL;
   if (!out_file) {
     if (tmp_fd >= 0) close(tmp_fd);
     fprintf(stderr, "[CFG] Failed to open %s for writing: %s\n",
             temp_file, strerror(errno));
     free(ciphertext);
-    return;
+    return false;
   }
 
   bool write_success =
@@ -1093,23 +1205,25 @@ static void config_write_file(const bot_state_t *state, const char *password) {
   if (!write_success) {
     fprintf(stderr, "[CFG] Failed to write config, keeping old config intact\n");
     remove(temp_file);
-    return;
+    return false;
   }
 
   if (rename(temp_file, CONFIG_FILE) != 0) {
     fprintf(stderr, "[CFG] Failed to rename %s to %s: %s\n",
             temp_file, CONFIG_FILE, strerror(errno));
     remove(temp_file);
-    return;
+    return false;
   }
   (void)fsync_parent(CONFIG_FILE);
   g_config_saves++;
+  return true;
 }
 
-void config_write(bot_state_t *state, const char *password) {
-  config_write_file(state, password);
+bool config_write(bot_state_t *state, const char *password) {
+  bool ok = config_write_file(state, password);
   if (state->hub_count > 0 && state->hub_authenticated)
     hub_client_push_config(state);
+  return ok;
 }
 
 /* Save config to disk only — does NOT push to hub.
@@ -1117,3 +1231,4 @@ void config_write(bot_state_t *state, const char *password) {
 void config_write_local(const bot_state_t *state, const char *password) {
   config_write_file(state, password);
 }
+

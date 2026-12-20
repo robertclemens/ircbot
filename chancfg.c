@@ -106,8 +106,8 @@ bool valid_chan_name(const char *s, size_t len) {
     return false;
   for (size_t i = 0; i < len; i++) {
     unsigned char c = (unsigned char)s[i];
-    if (c <= 0x20 || c == 0x7f || c == ',' || c == '|')
-      return false;
+    if (c <= 0x20 || c == 0x7f || c == ',' || c == '|' || c == ':')
+      return false; /* ':' since AC-4 (RFC 2812): an oper can be bound to every managed channel */
   }
   return true;
 }
@@ -126,9 +126,12 @@ static bool valid_modes_field(const char *s, size_t len) {
 
 /* --- settings field ------------------------------------------------------ */
 
-bool chancfg_parse_settings(const char *s, bool net, chan_settings_t *out) {
+static bool chancfg_parse_settings(const char *s, bool net, chan_settings_t *out) {
   memset(out, 0, sizeof(*out));
   size_t total = strlen(s);
+  /* C| and D| settings share one cap today; the static assert keeps the
+   * single check honest if one of them ever changes (CC-4). */
+  _Static_assert(C_SETTINGS_MAX == D_SETTINGS_MAX, "settings caps differ: check per kind");
   if (total > C_SETTINGS_MAX)
     return false;
   const char *p = s;
@@ -230,6 +233,23 @@ const char *chancfg_get_modes(const bot_state_t *state, const chan_t *c) {
 
 typedef struct { const char *p; size_t len; } fld_t;
 
+/* A channel field as the line carries it (still escaped): decode it, then
+ * apply the name rules to the RAW name, so the MAX_CHAN limit is not charged
+ * for the escape bytes (review CC-1).  False when it is not a valid name. */
+static bool chan_field(const fld_t *f, char *out, size_t cap) {
+  char tmp[3 * MAX_CHAN + 1];
+  if (f->len == 0 || f->len > 3 * MAX_CHAN - 1)
+    return false;
+  memcpy(tmp, f->p, f->len);
+  tmp[f->len] = '\0';
+  field_unescape_inplace(tmp);
+  size_t n = strlen(tmp);
+  if (!valid_chan_name(tmp, n) || n >= cap)
+    return false;
+  memcpy(out, tmp, n + 1);
+  return true;
+}
+
 /* Split `data` on '|' into at most `max` fields; the last takes the rest.
  * Returns the number of fields. */
 static int split_pipes(const char *data, fld_t *f, int max) {
@@ -256,23 +276,24 @@ static bool is_add_op(const fld_t *f, bool *add) {
 /* --- C| ------------------------------------------------------------------ */
 
 bool chancfg_apply_c_line(bot_state_t *state, const char *data) {
-  if (strlen(data) > C_LINE_MAX)
+  /* data + "C|" + "\n" must format: LINE_MAX - 2 (review RCC-1) */
+  if (strlen(data) > C_LINE_MAX - 2)
     return false;
+  /* Up to 6 fields are split and a 6th (anything after ts) is ignored on
+   * purpose: room for a later field and for a trailing '|' (review
+   * 2026-12-13 CC-5). */
   fld_t f[6];
   int n = split_pipes(data, f, 6);
   if (n < 5)
     return false;
   bool add;
   long long ts;
-  if (!valid_chan_name(f[0].p, f[0].len) || !valid_modes_field(f[1].p, f[1].len) ||
+  char name[MAX_CHAN];
+  if (!chan_field(&f[0], name, sizeof(name)) || !valid_modes_field(f[1].p, f[1].len) ||
       f[2].len > C_SETTINGS_MAX || !plain_text(f[2].p, f[2].len) ||
       !is_add_op(&f[3], &add) || !parse_ll(f[4].p, f[4].len, &ts) || ts <= 0)
     return false;
 
-  char name[MAX_CHAN];
-  memcpy(name, f[0].p, f[0].len);
-  name[f[0].len] = '\0';
-  field_unescape_inplace(name);
   chan_t *c = channel_find(state, name);
   if (!c) {
     if (!add)
@@ -285,8 +306,16 @@ bool chancfg_apply_c_line(bot_state_t *state, const char *data) {
     c->is_managed = false;
     c->timestamp = 0;
   }
-  if (!lww_accepts((time_t)ts, add, c->cfg_ts, c->cfg_active))
-    return false;
+  {
+    /* tie rule as the hub's rec_accepts: the greater "modes|settings|op" wins */
+    char in_tail[C_MODES_MAX + C_SETTINGS_MAX + 8], cur_tail[sizeof(in_tail)];
+    usnprintf(in_tail, sizeof(in_tail), "%.*s|%.*s|%s", (int)f[1].len, f[1].p,
+              (int)f[2].len, f[2].p, add ? "add" : "del");
+    usnprintf(cur_tail, sizeof(cur_tail), "%s|%s|%s", c->cfg_modes, c->cfg_settings,
+              c->cfg_active ? "add" : "del");
+    if (!lww_accepts_tail((time_t)ts, add, in_tail, c->cfg_ts, c->cfg_active, cur_tail))
+      return false;
+  }
 
   memcpy(c->cfg_modes, f[1].p, f[1].len);
   c->cfg_modes[f[1].len] = '\0';
@@ -311,7 +340,7 @@ int chancfg_format_c_line(const chan_t *c, char *buf, size_t len) {
 /* --- D| ------------------------------------------------------------------ */
 
 bool chancfg_apply_d_line(bot_state_t *state, const char *data) {
-  if (strlen(data) > D_LINE_MAX)
+  if (strlen(data) > D_LINE_MAX - 2)
     return false;
   fld_t f[3];
   int n = split_pipes(data, f, 3);
@@ -338,8 +367,8 @@ bool chancfg_apply_d_line(bot_state_t *state, const char *data) {
     if (strcmp(inc, cur) <= 0)
       return false;
   }
-  memcpy(state->net_modes, modes, sizeof(state->net_modes));
-  memcpy(state->net_settings, sets, sizeof(state->net_settings));
+  usnprintf(state->net_modes, sizeof(state->net_modes), "%s", modes);
+  usnprintf(state->net_settings, sizeof(state->net_settings), "%s", sets);
   flood_spec_t old_sq = state->net_set.fl[FL_SENDQ];
   chancfg_parse_settings(state->net_settings, true, &state->net_set);
   state->net_ts = (time_t)ts;
@@ -416,11 +445,21 @@ static cfg_ban_t *ban_slot(bot_state_t *state) {
   return oldest < 0 ? NULL : &state->cfg_bans[oldest];
 }
 
+/* What follows "<chan>|<mask>|" in the hub's stored B value, for the tie rule
+ * (the hub's rec_accepts compares that whole string). */
+static void ban_tail(const cfg_ban_t *b, char *out, size_t cap) {
+  usnprintf(out, cap, "%lld|%s|%s|%s|%s", (long long)b->expires, b->flags,
+            field_esc_tmp(b->setter), b->reason, b->active ? "add" : "del");
+}
+
 /* Store `in` under LWW.  True when the table changed. */
 static bool ban_store(bot_state_t *state, const cfg_ban_t *in) {
   cfg_ban_t *b = ban_find(state, in->chan, in->mask);
   if (b) {
-    if (!lww_accepts(in->ts, in->active, b->ts, b->active))
+    char in_tail[BAN_REASON_MAX + 3 * BAN_SETTER_MAX + 64], cur_tail[sizeof(in_tail)];
+    ban_tail(in, in_tail, sizeof(in_tail));
+    ban_tail(b, cur_tail, sizeof(cur_tail));
+    if (!lww_accepts_tail(in->ts, in->active, in_tail, b->ts, b->active, cur_tail))
       return false;
     if (in->active && !b->active && !ban_active_room(state, in->chan))
       return false;
@@ -443,7 +482,7 @@ static bool ban_store(bot_state_t *state, const cfg_ban_t *in) {
 
 bool chancfg_apply_b_line(bot_state_t *state, const char *data) {
   size_t dl = strlen(data);
-  if (dl > B_LINE_MAX)
+  if (dl > B_LINE_MAX - 2)
     return false;
   /* op and ts are the last two fields; the reason between is everything the
    * hub put there, kept whole. */
@@ -470,7 +509,8 @@ bool chancfg_apply_b_line(bot_state_t *state, const char *data) {
       ts <= 0)
     return false;
   bool all = (f[0].len == 1 && f[0].p[0] == '*');
-  if (!all && !valid_chan_name(f[0].p, f[0].len))
+  char bchan[MAX_CHAN];
+  if (!all && !chan_field(&f[0], bchan, sizeof(bchan)))
     return false;
   if (f[1].len == 0 || f[1].len > BAN_MASK_MAX || !plain_text(f[1].p, f[1].len) ||
       memchr(f[1].p, ' ', f[1].len))
@@ -493,12 +533,12 @@ bool chancfg_apply_b_line(bot_state_t *state, const char *data) {
 
   cfg_ban_t b;
   memset(&b, 0, sizeof(b));
-  memcpy(b.chan, f[0].p, f[0].len);
+  if (all) memcpy(b.chan, f[0].p, f[0].len); /* "*" */
+  else memcpy(b.chan, bchan, strlen(bchan));
   memcpy(b.mask, f[1].p, f[1].len);
   memcpy(b.flags, f[3].p, f[3].len);
   memcpy(b.setter, f[4].p, f[4].len);
   memcpy(b.reason, f[5].p, f[5].len);
-  field_unescape_inplace(b.chan);
   field_unescape_inplace(b.mask);
   field_unescape_inplace(b.setter);
   b.expires = (time_t)expires;
@@ -558,6 +598,21 @@ int chancfg_bans_for(const bot_state_t *state, const char *chan,
   return n;
 }
 
+/* Copy a ban reason into dst[BAN_REASON_MAX + 1]: control bytes, DEL and '|'
+ * become spaces; a reason over BAN_REASON_MAX is cut back to a UTF-8
+ * character boundary (utf8_cut), so a Rust bot never sees half a character
+ * and refuses the record.  Text that fits is copied unchanged. */
+static void ban_reason_copy(char *dst, const char *reason) {
+  size_t k = 0;
+  const char *r = reason;
+  for (; *r && k < BAN_REASON_MAX; r++)
+    dst[k++] = ((unsigned char)*r < 0x20 || *r == 0x7f || *r == '|')
+                   ? ' ' : *r;
+  if (*r)
+    k = utf8_cut(dst, k);
+  dst[k] = '\0';
+}
+
 /* A ban this bot sets on its own (flood, revenge): stored, pushed to the hub
  * as a bot-written B| (hub rules: timed, <= bantime, setter == our uuid, del
  * only of our own) and saved by the next debounced config flush.  Never
@@ -601,20 +656,15 @@ bool chancfg_bot_ban(bot_state_t *state, const char *chan, const char *mask,
     b.ts = old ? lww_next_ts(old->ts) : now;
     if (flags)
       usnprintf(b.flags, sizeof(b.flags), "%s", flags);
-    if (reason) {
-      size_t k = 0;
-      for (const char *r = reason; *r && k < BAN_REASON_MAX; r++)
-        b.reason[k++] = ((unsigned char)*r < 0x20 || *r == 0x7f || *r == '|')
-                            ? ' ' : *r;
-      b.reason[k] = '\0';
-    }
+    if (reason)
+      ban_reason_copy(b.reason, reason);
   }
   b.push_pending = true;
-  if (!ban_store(state, &b))
-    return false;
-
+  /* a record that cannot format is refused before it is stored (RCC-1) */
   char line[B_LINE_MAX + 2];
   int ll = chancfg_format_b_line(&b, line, sizeof(line));
+  if (ll < 0 || !ban_store(state, &b))
+    return false;
   if (ll > 0 && hub_client_push_lines(state, line, (size_t)ll)) {
     cfg_ban_t *st = ban_find(state, b.chan, b.mask);
     if (st)
@@ -644,10 +694,12 @@ bool chancfg_local_c(bot_state_t *state, chan_t *c, const char *modes,
   char data[C_LINE_MAX + 2];
   int w = usnprintf(data, sizeof(data), "%s|%s|%s|add|%lld", field_esc_tmp(c->name), modes,
                    settings, (long long)ts);
-  if (w < 0 || (size_t)w >= sizeof(data) || !chancfg_apply_c_line(state, data))
+  if (w < 0 || (size_t)w > C_LINE_MAX - 2 || !chancfg_apply_c_line(state, data))
     return false;
   char line[C_LINE_MAX + 4];
   int n = chancfg_format_c_line(c, line, sizeof(line));
+  if (n < 0)
+    return false;
   local_commit(state, line, n);
   return true;
 }
@@ -660,10 +712,12 @@ bool chancfg_local_d(bot_state_t *state, const char *modes,
   char data[D_LINE_MAX + 2];
   int w = usnprintf(data, sizeof(data), "%s|%s|%lld", modes, settings,
                    (long long)ts);
-  if (w < 0 || (size_t)w >= sizeof(data) || !chancfg_apply_d_line(state, data))
+  if (w < 0 || (size_t)w > D_LINE_MAX - 2 || !chancfg_apply_d_line(state, data))
     return false;
   char line[D_LINE_MAX + 4];
   int n = chancfg_format_d_line(state, line, sizeof(line));
+  if (n < 0)
+    return false;
   local_commit(state, line, n);
   return true;
 }
@@ -707,20 +761,16 @@ bool chancfg_local_ban(bot_state_t *state, const char *chan, const char *mask,
     usnprintf(b.setter, sizeof(b.setter), "%s", setter);
     if (flags)
       usnprintf(b.flags, sizeof(b.flags), "%s", flags);
-    size_t k = 0;
-    for (const char *r = reason ? reason : ""; *r && k < BAN_REASON_MAX; r++)
-      b.reason[k++] = ((unsigned char)*r < 0x20 || *r == 0x7f || *r == '|')
-                          ? ' ' : *r;
-    b.reason[k] = '\0';
+    ban_reason_copy(b.reason, reason ? reason : "");
     b.expires = expires;
     b.active = true;
     b.ts = old ? lww_next_ts(old->ts) : time(NULL);
   }
   b.push_pending = false;
-  if (!ban_store(state, &b))
-    return false;
   char line[B_LINE_MAX + 2];
   int n = chancfg_format_b_line(&b, line, sizeof(line));
+  if (n < 0 || !ban_store(state, &b))
+    return false;
   local_commit(state, line, n);
   return true;
 }
@@ -804,6 +854,8 @@ bool chancfg_item_help(int idx, char *def, size_t def_size, const char **what) {
 int chancfg_item_source(const bot_state_t *state, const chan_t *c, int idx) {
   bool chan_ok = c && c->cfg_active && c->cfg_ts > 0;
   bool net_ok = state->net_ts > 0;
+  if (idx < 0)
+    return 0;
   if (idx < CS_COUNT)
     return (chan_ok && !CSET[idx].net_only &&
             (c->cfg_set.present & (1u << idx))) ? 2

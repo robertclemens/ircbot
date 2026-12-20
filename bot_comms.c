@@ -134,21 +134,28 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
       char *sp;
       char *bot_command = strtok_r(cmd, " ", &sp);
       char *bot_arg1 = strtok_r(NULL, " ", &sp);
-      if (bot_command && bot_arg1 && strcasecmp(bot_command, "NETPROBE") == 0) {
-        /* the link proof: over IRC only (a hub relay proves nothing) */
-        if (sender_nick) netproof_probe(state, sender_nick, bot_arg1);
-      } else if (bot_command && bot_arg1 && strcasecmp(bot_command, "NETPROBE-OK") == 0) {
+      /* every command below needs an argument: without one nothing matches */
+      char none[1] = "";
+      if (!bot_command || !bot_arg1) bot_command = none;
+      if (strcasecmp(bot_command, "NETPROBE") == 0) {
+        /* the link proof: the WHOIS of the prober's nick is the proof, so a
+         * hub relay may carry the ask (2.5.7: the nick rides along; over
+         * IRC the sender's own nick is used) */
+        char *pnick = strtok_r(NULL, " ", &sp);
+        const char *who = sender_nick ? sender_nick
+                          : pnick && is_rfc_nick(pnick) ? pnick : NULL;
+        if (who) netproof_probe(state, who, bot_arg1);
+      } else if (strcasecmp(bot_command, "NETPROBE-OK") == 0) {
         char *srv = strtok_r(NULL, " ", &sp);
         char *by_srv = strtok_r(NULL, " ", &sp), *seen = strtok_r(NULL, " ", &sp);
         if (sender_nick) netproof_ok(state, bot_arg1, srv, sender_nick, by_srv, seen);
-      } else if (bot_command && bot_arg1 && strcasecmp(bot_command, "OPME") == 0) {
+      } else if (strcasecmp(bot_command, "OPME") == 0) {
         /* Only where we can: in the channel and opped (as OPUSER).  The
          * sender is a trusted bot, so +bitch does not apply to it. */
         chan_t *mc = sender_nick ? channel_find(state, bot_arg1) : NULL;
         if (mc && mc->status == C_IN && mc->i_am_opped)
           irc_printf(state, "MODE %s +o %s\r\n", mc->name, sender_nick);
-      } else if (bot_command && bot_arg1 &&
-                 strcasecmp(bot_command, "SETNICK") == 0) {
+      } else if (strcasecmp(bot_command, "SETNICK") == 0) {
         if (is_rfc_nick(bot_arg1)) {
           usnprintf(state->target_nick, MAX_NICK, "%s", bot_arg1);
           state->current_nick_ts = time(NULL);
@@ -159,8 +166,7 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
                                      "'%s' is not a valid IRC nick\n",
                       bot_who(state, 'b', sender->uuid), bot_arg1);
         }
-      } else if (bot_command && bot_arg1 &&
-                 strcasecmp(bot_command, "INVITE") == 0) {
+      } else if (strcasecmp(bot_command, "INVITE") == 0) {
         char *bot_arg2 = strtok_r(NULL, " ", &sp);
         char *imask = strtok_r(NULL, " ", &sp), *iuser = strtok_r(NULL, " ", &sp);
         char snick[MAX_NICK];
@@ -188,8 +194,7 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
             }
           }
         }
-      } else if (bot_command && bot_arg1 &&
-                 strcasecmp(bot_command, "OPUSER") == 0) {
+      } else if (strcasecmp(bot_command, "OPUSER") == 0) {
         /* OPUSER #chan nick: a person the sender vouched for (an admin or
          * an oper bound to the channel, user_flags plan §5).  +bitch still
          * holds here: only an authorised member is opped. */
@@ -201,7 +206,7 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
            * still that user's (2026-11-23) */
           const char *hm = NULL;
           for (int i = 0; i < oc->roster_count; i++)
-            if (irc_casecmp(oc->roster[i].nick, bot_arg2) == 0) hm = oc->roster[i].hostmask;
+            if (irc_casecmp(oc->roster[i].nick, bot_arg2) == 0) { hm = oc->roster[i].hostmask; break; }
           if (hm && auth_mask_equal(hm, omask) && auth_user_live_ok(state, ouser, hm, bot_arg1)) {
             log_message(L_INFO, state, "[BOT-COMMS] Opping %s in %s (bot req, %s checked)\n",
                         bot_arg2, bot_arg1, hm);
@@ -216,24 +221,21 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
                       "[BOT-COMMS] Not opping %s in %s for %s: no mask to check\n", bot_arg2,
                       bot_arg1, bot_who(state, 'b', sender->uuid));
         }
-      } else if (bot_command && bot_arg1 &&
-                 strcasecmp(bot_command, "UNBANUSER") == 0) {
+      } else if (strcasecmp(bot_command, "UNBANUSER") == 0) {
         /* UNBANUSER #chan nick!user@host: lift the bans that match a person
          * the sender vouched for (its hostmask as the IRC server showed it) */
         char *bot_arg2 = strtok_r(NULL, " ", &sp);
         if (bot_arg2 && strchr(bot_arg2, '!') && strchr(bot_arg2, '@'))
           chan_access_service(state, "", CHAN_REQ_UNBAN, bot_arg1, sender->uuid, NULL,
                               bot_arg2, NULL);
-      } else if (bot_command && bot_arg1 &&
-                 strcasecmp(bot_command, "UNBAN") == 0) {
+      } else if (strcasecmp(bot_command, "UNBAN") == 0) {
         /* Hubless counterpart of an elected (CMD_CHAN_DO) unban.  The mask matched
          * against the ban list is the sender's own b| record -- never
          * anything the sender put in the message -- so this cannot be used
          * to lift a ban on a third party. */
         chan_access_service(state, "", CHAN_REQ_UNBAN, bot_arg1, sender->uuid,
                             NULL, sender->mask, NULL);
-      } else if (bot_command && bot_arg1 &&
-                 strcasecmp(bot_command, "KEY") == 0) {
+      } else if (strcasecmp(bot_command, "KEY") == 0) {
         if (sender_nick)
           chan_access_service(state, "", CHAN_REQ_KEY, bot_arg1, sender->uuid,
                               NULL, NULL, sender_nick);
@@ -241,8 +243,7 @@ static void b2_open_and_dispatch(bot_state_t *state, const trusted_bot_t *sender
           log_message(L_DEBUG, state,
                       "[DEBUG] [BOT-COMM] KEY over hub relay has no reply "
                       "nick; the hub path answers these\n");
-      } else if (bot_command && bot_arg1 &&
-                 strcasecmp(bot_command, "KEYIS") == 0) {
+      } else if (strcasecmp(bot_command, "KEYIS") == 0) {
         char *bot_arg2 = strtok_r(NULL, " ", &sp);
         if (bot_arg2)
           chan_access_accept_key(state, bot_arg1, bot_arg2);
@@ -295,6 +296,9 @@ bool bot_comms_handle_privmsg(bot_state_t *state, const char *nick,
  * (hub relay when connected and the target is on a hub, else PRIVMSG).
  * irc_only: PRIVMSG whatever the hub link -- a failback because the hub did
  * not get the job done (bot chan request plan 2026-11-23). */
+/* Longest ~B2 line sent as a PRIVMSG: 512 minus ":nick!user@host PRIVMSG nick :" */
+#define B2_PRIVMSG_MAX 400
+
 static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
                      const char *target_nick, bool irc_only, const char *format,
                      va_list args)
@@ -315,7 +319,11 @@ static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
 
   char command_part[256];
   int vn = vusnprintf(command_part, sizeof(command_part), format, args);
-  if (vn < 0 || vn >= (int)sizeof(command_part)) return;
+  if (vn < 0 || vn >= (int)sizeof(command_part)) {
+    log_message(L_INFO, state, "[BOT-COMM] Command to %s too long (over %d bytes); not sent\n",
+                target_nick, (int)sizeof(command_part) - 1);
+    return;
+  }
 
   unsigned char rnd[8];
   if (RAND_bytes(rnd, sizeof(rnd)) != 1) return;
@@ -359,6 +367,15 @@ static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
     sent_via_hub = hub_client_relay_bot_command(state, tb->uuid, line);
   }
   if (!sent_via_hub) {
+    /* An ircd cuts the delivered line at 512 bytes, prefix included: a longer
+     * frame would arrive truncated and never open (review BC-1).  Same
+     * ceiling as the sealed replies (~400 characters). */
+    if (ll > B2_PRIVMSG_MAX) {
+      log_message(L_INFO, state,
+                  "[BOT-COMM] Command to %s is too long for a PRIVMSG (%d > %d): not sent\n",
+                  target_nick, ll, B2_PRIVMSG_MAX);
+      return;
+    }
     log_message(L_DEBUG, state, "[BOT-COMM] Sending ~B2 PRIVMSG to %s: %s\n",
                 target_nick, command_part);
     irc_printf(state, "PRIVMSG %s :%s\r\n", target_nick, line);

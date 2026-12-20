@@ -264,7 +264,8 @@ static const cmd_log_rule_t LOGGABLE_CMDS[] = {
   {"+hub", 0},     {"-hub", 0},     {"rekey", 0},     {"help", 0},
   {"dcc", 0},      {"servers", 0},  {"bots", 0},
   {"chanmode", 0}, {"chanset", 0},  {"+ban", 0},      {"-ban", 0},
-  {"bans", 0},
+  {"bans", 0},     {"chattr", 0},   {"chanoper", 0},  {"unban", 0},
+  {"key", 0},
   {NULL, 0}
 };
 
@@ -273,10 +274,12 @@ static const cmd_log_rule_t LOGGABLE_CMDS[] = {
  *   ~A2A <sig_b64> <ts>:<nonce>     auth request, Ed25519-signed
  *   ~A2K <b64(eph|iv|ct|tag)>       NOTICE reply: this bot's pubkey, sealed
  *                                   to the user's X25519 key
- *   ~A2  <b64(eph|iv|ct|tag)>       command, sealed to this bot's X25519 key
- *                                   with the user's static key mixed in
- *   ~A2S <b64(eph|iv|ct|tag)>       the same under its own label, asking for
- *                                   sealed replies (§4.7)
+ *   ~A2S <b64(eph|iv|ct|tag)>       command, sealed to this bot's X25519 key
+ *                                   with the user's static key mixed in; its
+ *                                   replies come back sealed (§4.7).  The
+ *                                   plain-reply ~A2 frame is refused since
+ *                                   2.5.7 (review CM-8): no reply, no key
+ *                                   ever leaves the bot in clear text
  *   ~A2R <b64(iv|ct|tag)>           a reply to a ~A2S command: "<seq>:<more>:
  *                                   <text>" under a key derived from that
  *                                   command's exchange (crypto_open_rk)
@@ -434,19 +437,19 @@ static void a2_handle_auth(bot_state_t *state, const char *nick,
               who->name, user_host);
 }
 
-/* ~A2 / ~A2S: open a sealed command.  Tries the key of every record whose
+/* ~A2S: open a sealed command.  Tries the key of every record whose
  * usermask matches the sender; the one whose tag verifies is the sender.
- * only_uuid (a DCC chat's owner, else NULL) limits that to one record.  With
- * rk (a ~A2S frame: its own label, so a rewritten tag does not open) the
- * reply key is derived into rk.  Returns the record with *cmd pointing into
+ * only_uuid (a DCC chat's owner, else NULL) limits that to one record.  The
+ * reply key is derived into rk (required: CM-8, every reply is sealed).  Returns the record with *cmd pointing into
  * pt, or NULL (logged, silent on the wire).  pt must hold SEAL_MAX_PLAINTEXT
  * + 1 bytes; the caller wipes pt and rk. */
 static user_record_t *a2_open_command(bot_state_t *state, const char *nick,
                                       const char *user_host, const char *dest,
                                       const char *only_uuid, const char *b64,
                                       unsigned char *rk, char *pt, char **cmd) {
-  const char *tag = rk ? "~A2S" : "~A2";
-  const char *label = rk ? A2S_LABEL : A2_LABEL;
+  const char *tag = "~A2S";
+  const char *label = A2S_LABEL;
+  if (!rk) return NULL;
   if (strlen(b64) > A2_B64_MAX) {
     log_message(L_CMD, state, "[CMD] %s from %s: oversized\n", tag, user_host);
     return NULL;
@@ -630,6 +633,11 @@ static void run_user_command(bot_state_t *state, const char *nick,
   char *arg3    = strtok_r(NULL,     " ", &sp_cmd);
   bool is_admin = command && auth_user->type == 'a';
   bool is_op    = command && auth_user->type == 'o';
+  if (!command) {
+    log_message(L_CMD, state, "[CMD_DEBUG] Empty command from %s.\n", user_host);
+    secure_wipe(argbuf, sizeof(argbuf));
+    return;
+  }
   if (!is_admin && !is_op) {
     log_message(L_CMD, state, "[CMD_DEBUG] Auth failed for %s.\n", user_host);
     secure_wipe(argbuf, sizeof(argbuf));
@@ -713,8 +721,9 @@ void commands_handle_private_message(bot_state_t *state, const char *nick,
 
   /* --- Block 2: admin/oper (irchub/docs/passwordless.md §4) ---
    * ~A2A is the auth request, answered with a ~A2K lockbox and nothing else;
-   * ~A2 / ~A2S carry a sealed command (~A2S: sealed replies).  Anything else
-   * is unauthenticated and dropped below. */
+   * ~A2S carries a sealed command and gets sealed replies; a plain-reply ~A2
+   * frame is refused (CM-8).  Anything else is unauthenticated and dropped
+   * below. */
   /* §9.1: a host the msg / ctcp flood ignores (or quiet mode) gets nothing
    * from here on -- no auth reply, no command.  Authorised hosts never are. */
   if (botflood_host_ignored(state, user_host))
@@ -734,18 +743,19 @@ void commands_handle_private_message(bot_state_t *state, const char *nick,
   bool sealed = strncmp(message, "~A2S ", 5) == 0;
   cmd_plaintext[0] = '\0';
 
-  if (sealed || strncmp(message, "~A2 ", 4) == 0) {
-    auth_user = a2_open_command(state, nick, user_host, dest, NULL,
-                                message + (sealed ? 5 : 4), sealed ? rk : NULL,
+  if (sealed) {
+    auth_user = a2_open_command(state, nick, user_host, dest, NULL, message + 5, rk,
                                 cmd_plaintext, &cmd_line);
+  } else if (strncmp(message, "~A2 ", 4) == 0) {
+    log_message(L_CMD, state, "[CMD] ~A2 from %s refused: commands must ask for sealed "
+                              "replies (~A2S) since 2.5.7\n", user_host);
   }
   /* Nothing past this point may run for an unauthenticated sender. */
   if (auth_user && cmd_line)
-    a2_dispatch(state, nick, user_host, dest, auth_user, cmd_line,
-                sealed ? rk : NULL);
+    a2_dispatch(state, nick, user_host, dest, auth_user, cmd_line, rk);
   else {
-    /* plain text, a retired frame, or a ~A2/~A2S that did not open: all
-     * count against the host's msg flood */
+    /* plain text, a retired frame (~A2 too), or a ~A2S that did not open:
+     * all count against the host's msg flood */
     botflood_msg(state, user_host);
     log_message(L_CMD, state, "[CMD_DEBUG] Auth failed for %s.\n", user_host);
   }
@@ -757,10 +767,11 @@ void commands_handle_private_message(bot_state_t *state, const char *nick,
 
 bool commands_handle_dcc_line(bot_state_t *state, dcc_session_t *s,
                               char *line) {
-  bool sealed = strncmp(line, "~A2S ", 5) == 0;
-  if (!sealed && strncmp(line, "~A2 ", 4) != 0) {
+  /* CM-8: only ~A2S; a plain-reply ~A2 frame ends the chat like any other
+   * line that is not a sealed command */
+  if (strncmp(line, "~A2S ", 5) != 0) {
     log_message(L_CMD, state, "[CMD] DCC line from %s (%s) is not a sealed "
-                              "command\n", s->name, s->user_host);
+                              "command (~A2S)\n", s->name, s->user_host);
     return false;
   }
   char cmd_plaintext[SEAL_MAX_PLAINTEXT + 1];
@@ -772,16 +783,13 @@ bool commands_handle_dcc_line(bot_state_t *state, dcc_session_t *s,
    * context.  The chat was granted to an admin: a record demoted since then
    * ends it. */
   user_record_t *who = a2_open_command(state, s->nick, s->user_host,
-                                       s->botnick, s->uuid,
-                                       line + (sealed ? 5 : 4),
-                                       sealed ? rk : NULL, cmd_plaintext,
-                                       &cmd_line);
+                                       s->botnick, s->uuid, line + 5, rk,
+                                       cmd_plaintext, &cmd_line);
   bool ok = who && cmd_line && who->type == 'a';
   if (ok) {
     s->last_active = time(NULL);
     state->dcc_reply = s;
-    a2_dispatch(state, s->nick, s->user_host, s->botnick, who, cmd_line,
-                sealed ? rk : NULL);
+    a2_dispatch(state, s->nick, s->user_host, s->botnick, who, cmd_line, rk);
     state->dcc_reply = NULL;
   }
   secure_wipe(cmd_plaintext, sizeof(cmd_plaintext));
@@ -868,8 +876,8 @@ static void help_auth(bot_state_t *state, const char *nick) {
     ".private.b64.",
     "On the first command to a bot the script sends a signed ~A2A request; "
     "the bot answers with a ~A2K notice carrying its public key (the script "
-    "shows its fingerprint). Commands then travel sealed as ~A2 frames; as "
-    "~A2S, the bot's replies are sealed too (~A2R) and the script shows them "
+    "shows its fingerprint). Commands then travel sealed as ~A2S frames and "
+    "the bot's replies come back sealed too (~A2R); the script shows them "
     "decrypted, marked with a lock.",
     "Compare that fingerprint once with this bot's 'status' or the hub console's "
     "'bot list'. After a bot 'rekey', run /botforget <bot> so the script "
@@ -1243,6 +1251,12 @@ static char bot_cmd_flag(bot_state_t *state, const user_record_t *me, const char
   char f = 0;
   for (size_t i = 0; i < sizeof(BOT_CMD_FLAGS) / sizeof(BOT_CMD_FLAGS[0]); i++)
     if (strcasecmp(command, BOT_CMD_FLAGS[i].name) == 0) f = BOT_CMD_FLAGS[i].flag;
+  if (strcasecmp(command, "chnick") == 0) {
+    /* a rename of a user record follows the target's role like 'x'; a bot's
+     * own nick or a trusted bot stays +b */
+    const user_record_t *ct = arg1 ? user_by_name(state, arg1) : NULL;
+    return !ct ? f : ct->type == 'a' ? 'a' : 'o';
+  }
   if (f != 'x') return f;
   if (strcasecmp(command, "chkey") == 0) {
     if (arg1 && arg1[0] == '#') return 'c';              /* chkey #chan <key> */
@@ -1262,6 +1276,27 @@ static bool bot_has_flag(bot_state_t *state, const user_record_t *me, char f) {
  * when it can; otherwise the hub's channel-request election is asked (the
  * answer comes back as CMD_USER_CHAN_RESULT), and with no hub every trusted
  * bot over ~B2.  key never needs anyone: this bot holds every channel's key. */
+/* CM-2: the nick op/invite must act on.  Typed on IRC it is the sender; in a
+ * DCC chat it is the owner's nick as tracked since the offer (dcc_note_nick),
+ * refused when that is unknown (QUIT / a NICK not followed) or when a channel
+ * roster shows that nick under another user@host. */
+static const char *chat_target_nick(bot_state_t *state, const char *nick) {
+  const dcc_session_t *s = state->dcc_reply;
+  if (!s) return nick;
+  if (!s->cur_known) return NULL;
+  const char *want = strchr(s->user_host, '!');
+  want = want ? want + 1 : s->user_host;
+  for (const chan_t *c = state->chanlist; c; c = c->next) {
+    for (int i = 0; i < c->roster_count; i++) {
+      if (irc_casecmp(c->roster[i].nick, s->cur_nick) != 0) continue;
+      const char *bang = strchr(c->roster[i].hostmask, '!');
+      const char *have = bang ? bang + 1 : c->roster[i].hostmask;
+      if (irc_casecmp(have, want) != 0) return NULL;
+    }
+  }
+  return s->cur_nick;
+}
+
 static void user_chan_command(bot_state_t *state, const char *nick, const char *user_host,
                               const user_record_t *me, const char *kind, const char *arg1) {
   if (!arg1 || !arg1[0]) {
@@ -1271,7 +1306,7 @@ static void user_chan_command(bot_state_t *state, const char *nick, const char *
   char chan[MAX_CHAN];
   if (usnprintf(chan, sizeof(chan), "%s%s", (arg1[0] == '#' || arg1[0] == '&') ? "" : "#",
                arg1) >= (int)sizeof(chan) ||
-      !access_chan_name_ok(chan) || strcmp(chan, "*") == 0) {
+      !access_chan_name_ok(chan)) {
     irc_printf(state, "PRIVMSG %s :Error: '%s' is not a channel.\r\n", nick, arg1);
     return;
   }
@@ -1294,12 +1329,24 @@ static void user_chan_command(bot_state_t *state, const char *nick, const char *
       irc_printf(state, "PRIVMSG %s :No key is stored for %s.\r\n", nick, chan);
     return;
   }
+  const char *tn = nick; /* who op / invite act on */
+  if (strcmp(kind, "op") == 0 || strcmp(kind, "invite") == 0) {
+    tn = chat_target_nick(state, nick);
+    if (!tn) {
+      irc_printf(state, "PRIVMSG %s :Error: I cannot tell which IRC nick is yours any more "
+                        "(it changed or quit since this chat opened); send '%s %s' by "
+                        "PRIVMSG instead.\r\n", nick, kind, chan);
+      log_message(L_CMD, state, "[CMD] %s refused '%s %s' from DCC: owner nick unknown\n",
+                  me->name, kind, chan);
+      return;
+    }
+  }
   bool can = c->status == C_IN && c->i_am_opped;
   if (can) {
     if (strcmp(kind, "op") == 0) {
-      irc_printf(state, "MODE %s +o %s\r\n", chan, nick);
+      irc_printf(state, "MODE %s +o %s\r\n", chan, tn);
     } else if (strcmp(kind, "invite") == 0) {
-      irc_printf(state, "INVITE %s %s\r\n", nick, chan);
+      irc_printf(state, "INVITE %s %s\r\n", tn, chan);
       irc_printf(state, "PRIVMSG %s :Inviting you to %s\r\n", nick, chan);
     } else {
       chan_access_service(state, "", CHAN_REQ_UNBAN, chan, me->uuid, NULL, user_host, NULL);
@@ -1308,11 +1355,11 @@ static void user_chan_command(bot_state_t *state, const char *nick, const char *
     return;
   }
   /* Escalate: the hub (one elected bot does it), else the trusted bots */
-  if (hub_client_send_user_chan_request(state, kind, chan, me->uuid, nick, user_host)) {
+  if (hub_client_send_user_chan_request(state, kind, chan, me->uuid, tn, user_host)) {
     irc_printf(state, "PRIVMSG %s :I am not opped in %s; asked the network.\r\n", nick, chan);
     return;
   }
-  bot_comms_user_chan_fallback(state, kind, chan, nick, user_host, me->uuid);
+  bot_comms_user_chan_fallback(state, kind, chan, tn, user_host, me->uuid);
   irc_printf(state, "PRIVMSG %s :I am not opped in %s; asked the other bots.\r\n", nick, chan);
 }
 
@@ -1357,10 +1404,25 @@ static void help_user_chan(bot_state_t *state, const char *nick, const char *cmd
                       "match you (asks the network if this bot is not opped there).\r\n", nick);
   else
     irc_printf(state, "PRIVMSG %s :Syntax: key <#channel> - The channel's key, sent to you "
-                      "(sealed when you sign in with ~A2S).\r\n", nick);
+                      "(sealed, as every reply).\r\n", nick);
   irc_printf(state, "PRIVMSG %s :  Admins: needs +c.  Opers: the channels you are bound to "
                     "(help shows them).\r\n", nick);
 }
+
+static const char * const HUB_ONLY_CMDS[] = {
+  "+admin", "-admin", "+oper", "-oper", "chattr", "chanoper",
+  "+usermask", "-usermask",
+  "+bot", "-bot",
+  "join", "part",
+  "chkey",
+  "chanmode", "chanset", "+ban", "-ban", /* modes.md §5.2 */
+  /* +hub / -hub are intentionally NOT here: hub membership is a
+   * bot-local connection concern (the hub-only-mutation boundary
+   * covers mesh-replicated records, not which hubs this bot dials),
+   * and with per-hub keypairs adding a hub must work even under
+   * opt 'h'. */
+  NULL
+};
 
 /* help (admin): the commands this admin may run here, by row; opt 'h' hides
  * the ones that must go through the hub console.  A target-dependent command
@@ -1376,10 +1438,6 @@ static void help_admin_list(bot_state_t *state, const char *nick, const user_rec
     {"chanmode", "chanset", "+ban", "-ban", "bans", NULL},
     {"setlog", "getlog", "update", "help", NULL},
   };
-  static const char *const HUB_ONLY[] = {"+admin", "-admin", "chattr", "+oper", "-oper",
-                                         "chanoper", "+usermask", "-usermask", "+bot", "-bot",
-                                         "join", "part", "chkey", "chanmode", "chanset",
-                                         "+ban", "-ban", NULL};
   bool hub_only = is_opt_set(state, OPT_HUB_ONLY_MUTATIONS);
   for (size_t r = 0; r < sizeof(ROWS) / sizeof(ROWS[0]); r++) {
     char line[256];
@@ -1388,7 +1446,7 @@ static void help_admin_list(bot_state_t *state, const char *nick, const user_rec
     for (int k = 0; ROWS[r][k]; k++) {
       const char *c = ROWS[r][k];
       bool hidden = false;
-      for (int h = 0; hub_only && HUB_ONLY[h] && !hidden; h++) hidden = strcmp(c, HUB_ONLY[h]) == 0;
+      for (int h = 0; hub_only && HUB_ONLY_CMDS[h] && !hidden; h++) hidden = strcmp(c, HUB_ONLY_CMDS[h]) == 0;
       if (hidden) continue;
       char f = 0;
       for (size_t i = 0; i < sizeof(BOT_CMD_FLAGS) / sizeof(BOT_CMD_FLAGS[0]); i++)
@@ -1425,20 +1483,6 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
      * refuses local mutation of hub-authoritative records.  These commands
      * must be performed on the hub console instead.  Help text also hides them. */
     if (is_opt_set(state, OPT_HUB_ONLY_MUTATIONS)) {
-      static const char * const HUB_ONLY_CMDS[] = {
-        "+admin", "-admin", "+oper", "-oper", "chattr", "chanoper",
-        "+usermask", "-usermask",
-        "+bot", "-bot",
-        "join", "part",
-        "chkey",
-        "chanmode", "chanset", "+ban", "-ban", /* modes.md §5.2 */
-        /* +hub / -hub are intentionally NOT here: hub membership is a
-         * bot-local connection concern (the hub-only-mutation boundary
-         * covers mesh-replicated records, not which hubs this bot dials),
-         * and with per-hub keypairs adding a hub must work even under
-         * opt 'h'. */
-        NULL
-      };
       for (int i = 0; HUB_ONLY_CMDS[i]; i++) {
         if (strcasecmp(command, HUB_ONLY_CMDS[i]) == 0) {
           irc_printf(state,
@@ -1533,15 +1577,18 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         irc_printf(state, "PRIVMSG %s :Syntax: join <#channel>\r\n", nick);
         return;
       }
-      if (arg1[0] == '#') {
-        usnprintf(channel_name, sizeof(channel_name), "%s", arg1);
-      } else {
-        usnprintf(channel_name, sizeof(channel_name), "#%s", arg1);
+      int cn_len = (arg1[0] == '#')
+                       ? usnprintf(channel_name, sizeof(channel_name), "%s", arg1)
+                       : usnprintf(channel_name, sizeof(channel_name), "#%s", arg1);
+      /* a cut name must not pass as a different, shorter channel (CM-5) */
+      if (cn_len < 0 || (size_t)cn_len >= sizeof(channel_name) ||
+          !valid_chan_name(channel_name, strlen(channel_name))) {
+        irc_printf(state, "PRIVMSG %s :Error: %.64s is not a channel name.\r\n", nick,
+                   arg1);
+        return;
       }
-
-      if (!valid_chan_name(channel_name, strlen(channel_name))) {
-        irc_printf(state, "PRIVMSG %s :Error: %s is not a channel name.\r\n", nick,
-                   channel_name);
+      if (arg2 && !chancmd_key_ok(arg2)) {
+        irc_printf(state, "PRIVMSG %s :Error: that is not a usable channel key.\r\n", nick);
         return;
       }
       chan_t *c = channel_find(state, channel_name);
@@ -1561,15 +1608,13 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           return;
         }
       }
-      if (c) {
-        if (arg2)
-          usnprintf(c->ckey, MAX_KEY, "%s", arg2);
-        c->is_managed = true;      // Mark as managed for syncing
-        c->timestamp = lww_next_ts(prev_ts > c->l_ts ? prev_ts : c->l_ts);
-        chan_key_refresh(c);
-        log_message(L_DEBUG, state, "[JOIN] Channel %s: re-enabled ts=%ld\n",
-                    channel_name, (long)c->timestamp);
-      }
+      if (arg2)
+        usnprintf(c->ckey, MAX_KEY, "%s", arg2);
+      c->is_managed = true;      // Mark as managed for syncing
+      c->timestamp = lww_next_ts(prev_ts > c->l_ts ? prev_ts : c->l_ts);
+      chan_key_refresh(c);
+      log_message(L_DEBUG, state, "[JOIN] Channel %s: re-enabled ts=%ld\n",
+                  channel_name, (long)c->timestamp);
       config_write_with_state_pass(state); /* pushes to the hub as well */
       irc_printf(state, "PRIVMSG %s :JOIN %s and saving config file.\r\n", nick,
                  arg1);
@@ -1596,6 +1641,9 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                     channel_name, (long)c->timestamp);
         irc_printf(state, "PART %s\r\n", channel_name);
         config_write_with_state_pass(state);
+      } else {
+        irc_printf(state, "PRIVMSG %s :Error: Channel %s is not in my list.\r\n",
+                   nick, channel_name);
       }
     } else if (strcasecmp(command, "op") == 0 || strcasecmp(command, "invite") == 0 ||
                strcasecmp(command, "unban") == 0 || strcasecmp(command, "key") == 0) {
@@ -1622,14 +1670,25 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       trusted_bot_t nb;
       memset(&nb, 0, sizeof(nb));
-      if (strlen(arg1) >= sizeof(nb.mask) || !strchr(arg1, '!') ||
+      /* the escaped mask must fit as the loader reads it (review RCG-1) */
+      char esc_chk[MAX_MASK_LEN];
+      if (!field_escape(arg1, esc_chk, sizeof(nb.mask)) || !strchr(arg1, '!') ||
           !strchr(arg1, '@')) {
         irc_printf(state, "PRIVMSG %s :Error: mask must be nick!user@host "
                           "(max %d chars).\r\n", nick, MAX_MASK_LEN - 1);
         return;
       }
-      if (strlen(arg2) != 36 || arg2[8] != '-' || arg2[13] != '-' ||
-          arg2[18] != '-' || arg2[23] != '-') {
+      /* Same 8-4-4-4-12 hex shape the loader (is_uuid_field) accepts, so a
+       * saved b| line is never dropped at the next start. */
+      bool uuid_ok = strlen(arg2) == 36;
+      for (size_t k = 0; uuid_ok && k < 36; k++) {
+        bool dash = (k == 8 || k == 13 || k == 18 || k == 23);
+        char c = arg2[k];
+        uuid_ok = dash ? c == '-'
+                       : ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                          (c >= 'A' && c <= 'F'));
+      }
+      if (!uuid_ok) {
         irc_printf(state, "PRIVMSG %s :Error: '%s' is not a bot UUID.\r\n",
                    nick, arg2);
         return;
@@ -1646,7 +1705,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       for (int i = 0; i < state->trusted_bot_count; i++) {
         if (strcasecmp(state->trusted_bots[i].mask, arg1) == 0 ||
-            strcmp(state->trusted_bots[i].uuid, arg2) == 0) {
+            strcasecmp(state->trusted_bots[i].uuid, arg2) == 0) {
           irc_printf(
               state,
               "PRIVMSG %s :Error: Trusted bot '%s' already exists (same mask "
@@ -1790,7 +1849,10 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       /* Servers section — only shown when multiple servers configured */
       if (state->server_count > 1) {
         irc_printf(state, "PRIVMSG %s :+-[ Servers ]---------------------------------------------------------------\r\n", nick);
-        char srv_line[600] = ""; int soff = 0;
+        /* Wrapped at 68 columns; the separator and the entry are one unit, so a
+         * line never ends in ", " and never runs past the IRC line limit
+         * (review 2026-12-13 CM-10). */
+        char srv_line[260] = ""; int soff = 0;
         for (int i = 0; i < state->server_count; i++) {
           const char *s = state->server_list[i];
           if (!s) continue;
@@ -1802,15 +1864,17 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           usnprintf(entry, sizeof(entry), "%s%s%s%s%s", is_cur ? "*" : " ", s,
                    held[0] ? " (" : "", held, held[0] ? ")" : "");
           int elen = (int)strlen(entry);
-          if (soff > 0 && soff + 2 + elen < (int)sizeof(srv_line) - 1) {
-            srv_line[soff++] = ','; srv_line[soff++] = ' ';
+          if (soff > 0 && soff + 2 + elen > 68) {
+            irc_printf(state, "PRIVMSG %s :| %s,\r\n", nick, srv_line);
+            soff = 0; srv_line[0] = '\0';
           }
+          if (soff > 0) { srv_line[soff++] = ','; srv_line[soff++] = ' '; }
           if (soff + elen < (int)sizeof(srv_line) - 1) {
             memcpy(srv_line + soff, entry, (size_t)elen);
             soff += elen; srv_line[soff] = '\0';
           }
         }
-        irc_printf(state, "PRIVMSG %s :| %s\r\n", nick, srv_line);
+        if (soff > 0) irc_printf(state, "PRIVMSG %s :| %s\r\n", nick, srv_line);
       }
 
       /* Channels section — collect IN and OUT into comma-wrapped lines */
@@ -2033,6 +2097,13 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         for (int i = 0; i < state->user_record_count; i++) {
           user_record_t *u = &state->user_records[i];
           if (u->is_active && strcasecmp(u->name, arg1) == 0) {
+            if (is_opt_set(state, OPT_HUB_ONLY_MUTATIONS)) {
+              irc_printf(state,
+                         "PRIVMSG %s :Error: renaming a user is disabled - network is in "
+                         "hub-only-mutation mode (opt 'h'). Use the hub console.\r\n",
+                         nick);
+              return;
+            }
             usnprintf(u->name, sizeof(u->name), "%s", arg2);
             u->timestamp = lww_next_ts(u->timestamp);
             config_write_with_state_pass(state);
@@ -2060,7 +2131,9 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           const char *bang = strchr(tb->mask, '!');
           int nm = bang ? usnprintf(newmask, sizeof(newmask), "%s%s", arg2, bang)
                         : usnprintf(newmask, sizeof(newmask), "%s", arg2);
-          if (nm < 0 || nm >= (int)sizeof(newmask)) {
+          char esc_nm[MAX_MASK_LEN]; /* escaped length, as the loader reads it (RCG-1) */
+          if (nm < 0 || nm >= (int)sizeof(newmask) ||
+              !field_escape(newmask, esc_nm, sizeof(esc_nm))) {
             irc_printf(state, "PRIVMSG %s :Error: resulting mask too long.\r\n",
                        nick);
             return;
@@ -2250,8 +2323,28 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         irc_printf(state, "PRIVMSG %s :Error: name too long (max 63).\r\n", nick);
         return;
       }
+      /* Same uniqueness as chnick, plus a plain charset: no wildcard, mask or
+       * separator characters (review 2026-12-13 CM-11). */
+      for (const char *q = arg1; *q; q++) {
+        if ((unsigned char)*q <= ' ' || (unsigned char)*q >= 0x7f || strchr("*?!@|:%,", *q)) {
+          irc_printf(state, "PRIVMSG %s :Error: name may not contain spaces or "
+                            "any of * ? ! @ | : %% ,\r\n", nick);
+          return;
+        }
+      }
+      bool name_clash = irc_casecmp(state->target_nick, arg1) == 0;
+      for (int i = 0; i < state->trusted_bot_count && !name_clash; i++) {
+        char bnick[MAX_NICK];
+        auth_trusted_bot_nick(&state->trusted_bots[i], bnick);
+        name_clash = irc_casecmp(bnick, arg1) == 0;
+      }
+      if (name_clash) {
+        irc_printf(state, "PRIVMSG %s :Error: name '%s' is a bot's nick.\r\n", nick, arg1);
+        return;
+      }
+      char esc_chk[MAX_MASK_LEN]; /* escaped length, as the loader reads it (RCG-4) */
       if (!strchr(arg3, '!') || !strchr(arg3, '@') ||
-          strlen(arg3) >= MAX_MASK_LEN) {
+          !field_escape(arg3, esc_chk, sizeof(esc_chk))) {
         irc_printf(state, "PRIVMSG %s :Error: mask must be nick!user@host "
                           "(max %d chars)\r\n", nick, MAX_MASK_LEN - 1);
         return;
@@ -2463,8 +2556,12 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       if (!arg1 || !arg2) {
         irc_printf(state, "PRIVMSG %s :Syntax: +usermask <name> <nick!user@host>\r\n", nick); return;
       }
-      if (!strchr(arg2,'!') || !strchr(arg2,'@')) {
-        irc_printf(state, "PRIVMSG %s :Error: mask must contain ! and @\r\n", nick); return;
+      char esc_chk[MAX_MASK_LEN]; /* escaped length, as the loader reads it (RCG-4) */
+      if (!strchr(arg2,'!') || !strchr(arg2,'@') ||
+          !field_escape(arg2, esc_chk, sizeof(esc_chk))) {
+        irc_printf(state, "PRIVMSG %s :Error: mask must contain ! and @ (max %d chars)\r\n",
+                   nick, MAX_MASK_LEN - 1);
+        return;
       }
       user_record_t *tum = NULL;
       for (int i = 0; i < state->user_record_count; i++) {
@@ -2629,7 +2726,11 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           field_unescape_inplace(nm); /* a bot's nick travels escaped (plan H3) */
           int w = usnprintf(offline + off, sizeof(offline) - off, "%s%s (%s)",
                            off ? ", " : "", nm, ts_buf);
-          if (w < 0 || (size_t)w >= sizeof(offline) - off) { omitted++; continue; }
+          if (w < 0 || (size_t)w >= sizeof(offline) - off) {
+            offline[off] = '\0'; /* no half entry */
+            omitted++;
+            continue;
+          }
           off += (size_t)w;
           listed++;
         }
@@ -2807,7 +2908,11 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       /* Validate address has a host and a numeric port. */
       const char *colon = strrchr(arg1, ':');
-      if (!colon || colon == arg1 || atoi(colon + 1) <= 0) {
+      char *port_end = NULL;
+      long port_v = (colon && colon[1] >= '0' && colon[1] <= '9')
+                        ? strtol(colon + 1, &port_end, 10) : 0;
+      if (!colon || colon == arg1 || !port_end || *port_end != '\0' ||
+          port_v < 1 || port_v > 65535 || strlen(arg1) >= sizeof(state->hubs[0].addr)) {
         irc_printf(state,
                    "PRIVMSG %s :Error: address must be HOST:PORT (e.g. "
                    "hub.example.com:7000).\r\n", nick);
@@ -2815,7 +2920,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       /* Duplicate check (by address). */
       for (int i = 0; i < state->hub_count; i++) {
-        if (strcmp(state->hubs[i].addr, arg1) == 0) {
+        if (strcasecmp(state->hubs[i].addr, arg1) == 0) {
           irc_printf(state,
                      "PRIVMSG %s :Error: Hub '%s' already exists. Remove it "
                      "with -hub first to change its key.\r\n", nick, arg1);
@@ -2870,7 +2975,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       }
       int found = -1;
       for (int i = 0; i < state->hub_count; i++)
-        if (strcmp(state->hubs[i].addr, arg1) == 0) {
+        if (strcasecmp(state->hubs[i].addr, arg1) == 0) {
           found = i;
           break;
         }
@@ -2878,6 +2983,11 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         // Check if this is the currently connected hub
         bool is_current_hub = (state->hub_connected &&
                                strcmp(state->current_hub, arg1) == 0);
+        /* A dial in flight to this entry carries a copy of its pinned key:
+         * tear it down too (review 2026-12-13 CM-7) */
+        if (!is_current_hub && state->hub_dial_idx == found &&
+            (state->hub_connecting || state->hub_fd != -1))
+          is_current_hub = true;
 
         // If removing the currently connected hub, disconnect first
         if (is_current_hub) {
@@ -2893,6 +3003,16 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         state->hub_count--;
         memset(&state->hubs[state->hub_count], 0,
                sizeof(state->hubs[state->hub_count]));
+        /* the per-index state moves with the array (CM-7) */
+        for (int i = found; i < MAX_HUBS - 1; i++)
+          state->hub_net_refused[i] = state->hub_net_refused[i + 1];
+        state->hub_net_refused[MAX_HUBS - 1] = 0;
+        {
+          unsigned low = found > 0 ? ((1u << found) - 1u) : 0u;
+          state->hub_tried = (state->hub_tried & low) | ((state->hub_tried >> 1) & ~low);
+        }
+        if (state->hub_dial_idx == found) state->hub_dial_idx = -1;
+        else if (state->hub_dial_idx > found) state->hub_dial_idx--;
         /* The last hub gone: the bot is standalone and keeps the servers it
          * knew -- the usable pool becomes its s| list (plan §5.1, Q4). */
         if (state->hub_count == 0) pool_go_hubless(state);
@@ -2927,9 +3047,17 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
        * stores the new pub, re-verifies us against it on reconnect, and fans
        * it out to peer hubs. The UUID is unchanged.
        *
-       * Ordering is fail-safe: we push the new pub FIRST and only commit the
-       * new private key locally if that send succeeds, so an interrupted
-       * rekey can never leave us holding a key the hub has never seen. */
+       * 2.5.7 hub link (review 2026-12-13 CM-4): the new key is saved as
+       * pending (kn|) and its public half pushed; the bot signs with it only
+       * once the hub's CMD_REKEY_ACK says the hub stores it, and a link lost
+       * before that answer is settled at the next login
+       * (hub_client_rekey_start and the rekey_* helpers in hub_client.c).
+       *
+       * 2.5.6 hub (no ack; this path goes in 2.5.8): push the new pub FIRST
+       * and commit the new private key locally only if that send succeeded.
+       * A link that drops after the frame was written but before the hub
+       * stored it leaves us holding a key the hub never saw (an operator
+       * repairs it from the hub console). */
       if (state->hub_count == 0) {
         irc_printf(state,
                    "PRIVMSG %s :Error: no hub configured; nothing to rekey.\r\n",
@@ -2941,6 +3069,28 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                    "PRIVMSG %s :Error: not authenticated to a hub. Rekey needs "
                    "an active session so the new key is pushed under the old "
                    "one. Try again once connected.\r\n", nick);
+        return;
+      }
+
+      if (hub_client_link_takes_rekey_ack(state)) {
+        int rc = hub_client_rekey_start(state, nick);
+        if (rc == REKEY_SENT) {
+          unsigned char pp[HUB_KEY_RAW_LEN];
+          char rfp[KEY_FP_LEN + 1] = "?";
+          if (crypto_combined_pub_from_priv(state->hub_key_pending_raw, pp))
+            crypto_key_fingerprint(pp, rfp);
+          secure_wipe(pp, sizeof(pp));
+          irc_printf(state,
+                     "PRIVMSG %s :New key %s sent to the hub; it is used once the hub "
+                     "confirms it (you are told here). Clients then re-auth "
+                     "(/botforget %s).\r\n", nick, rfp, state->current_nick);
+        } else {
+          irc_printf(state, "PRIVMSG %s :Error: %s; key left UNCHANGED.\r\n", nick,
+                     rc == REKEY_BUSY     ? "a rekey is already waiting for the hub's confirmation"
+                     : rc == REKEY_NOSAVE ? "the new key could not be saved to the config file"
+                     : rc == REKEY_NOPUSH ? "failed to push the new pubkey to the hub"
+                                          : "keypair generation failed");
+        }
         return;
       }
 
@@ -2981,7 +3131,16 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       secure_wipe(state->hub_key, sizeof(state->hub_key));
       usnprintf(state->hub_key, sizeof(state->hub_key), "%s", new_priv_b64);
       bot_self_pub_refresh(state);
-      config_write_with_state_pass(state);
+      bool rekey_saved = config_write_with_state_pass(state);
+      if (!rekey_saved) {
+        irc_printf(state,
+                   "PRIVMSG %s :WARNING: the new key could NOT be saved to the "
+                   "config file; a restart would come back on the OLD key while "
+                   "the hub holds the new one. Fix the disk problem; an operator can "
+                   "repair the key from the hub console.\r\n", nick);
+        log_message(L_INFO, state,
+                    "[HUB] Rekey: config write FAILED; this key is not on disk\n");
+      }
 
       char rfp[KEY_FP_LEN + 1];
       crypto_key_fingerprint(new_pub, rfp);
@@ -3068,7 +3227,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
               "clears its hold and retries it now.\r\n",
               nick);
         } else if (strcasecmp(arg1, "op") == 0 || strcasecmp(arg1, "unban") == 0 ||
-                   strcasecmp(arg1, "key") == 0) {
+                   strcasecmp(arg1, "key") == 0 || strcasecmp(arg1, "invite") == 0) {
           help_user_chan(state, nick, arg1);
         } else if (strcasecmp(arg1, "status") == 0) {
           irc_printf(state, "PRIVMSG %s :Syntax: status - Show bot status.\r\n",
@@ -3199,8 +3358,6 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           irc_printf(state,
                      "PRIVMSG %s :Syntax: bans [#channel|*] - List the network bans (all, or one channel's "
                      "plus the '*' ones).\r\n", nick);
-        } else if (strcasecmp(arg1, "invite") == 0) {
-          help_user_chan(state, nick, arg1);
         } else if (strcasecmp(arg1, "auth") == 0) {
           help_auth(state, nick);
         } else if (strcasecmp(arg1, "dcc") == 0) {
@@ -3295,6 +3452,9 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                      nick, arg1);
         }
       }
+    } else {
+      irc_printf(state, "PRIVMSG %s :Unknown command '%s' (try help)\r\n", nick,
+                 command);
     }
 
   } else if (is_op) {
@@ -3358,5 +3518,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         }
       }
     }
+    /* anything else from an oper (admin-only verbs included) gets no reply:
+     * an oper is not told which admin commands exist (CM-12, test_20) */
   }
 }

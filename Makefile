@@ -82,6 +82,55 @@ else
 GC_LDFLAGS = -Wl,--gc-sections
 endif
 
+# Hardening (review 2026-12-13 MK-1): stack protector, FORTIFY, PIE, full RELRO,
+# stack-clash and CET protection, each added only when this compiler and linker
+# accept it (gcc 8.5 on Rocky 8, clang, the static musl release build, BSDs).
+# Their own variables on the compile and link lines, like WARNFLAGS and
+# GC_LDFLAGS, so a CFLAGS/LDFLAGS given on the command line (the release tooling
+# sets LDFLAGS for the static build) keeps them.  -pie is left to the compiler's
+# default for a -static link (static-pie there, checked by the release gate).
+# `make HARDEN=0` turns them all off.
+comma := ,
+HARDEN ?= 1
+ifeq ($(HARDEN),1)
+hflag_ok = $(shell echo 'int main(void){return 0;}' | $(CC) -x c $(1) -o /dev/null - >/dev/null 2>&1 && echo ok)
+HARDEN_CFLAGS :=
+HARDEN_LDFLAGS :=
+ifeq ($(call hflag_ok,-fstack-protector-strong),ok)
+HARDEN_CFLAGS += -fstack-protector-strong
+endif
+ifeq ($(call hflag_ok,-fstack-clash-protection),ok)
+HARDEN_CFLAGS += -fstack-clash-protection
+endif
+ifeq ($(call hflag_ok,-fcf-protection),ok)
+HARDEN_CFLAGS += -fcf-protection
+endif
+# FORTIFY needs optimisation, and some distributions' compilers already define
+# it (Ubuntu: level 3): do not lower that to 2.
+ifneq ($(filter -O1 -O2 -O3 -Os,$(CFLAGS)),)
+ifeq ($(shell echo | $(CC) -E -dM $(filter -O%,$(CFLAGS)) -x c - 2>/dev/null | grep -c _FORTIFY_SOURCE),0)
+HARDEN_CFLAGS += -D_FORTIFY_SOURCE=2
+endif
+endif
+ifeq ($(call hflag_ok,-fPIE),ok)
+HARDEN_CFLAGS += -fPIE
+ifeq ($(findstring -static,$(LDFLAGS)),)
+ifeq ($(call hflag_ok,-fPIE -pie),ok)
+HARDEN_LDFLAGS += -pie
+endif
+endif
+endif
+ifeq ($(call hflag_ok,-Wl$(comma)-z$(comma)relro$(comma)-z$(comma)now),ok)
+HARDEN_LDFLAGS += -Wl,-z,relro,-z,now
+endif
+# A non-executable stack stated to the linker, not left to the objects' notes:
+# the static musl build LTO-links Alpine libraries whose mixed -Wa options make
+# lto-wrapper drop --noexecstack ("dropping all '-Xassembler' options").
+ifeq ($(call hflag_ok,-Wl$(comma)-z$(comma)noexecstack),ok)
+HARDEN_LDFLAGS += -Wl,-z,noexecstack
+endif
+endif
+
 # Add HAVE_CURL flag if curl support is enabled
 ifeq ($(USE_CURL),1)
 CFLAGS += -DHAVE_CURL
@@ -99,13 +148,13 @@ OBJS = $(SRCS:.c=.o)
 # Executable name
 TARGET = ircbot
 
-.PHONY: all clean keygen dev
+.PHONY: all clean keygen bot-auth dev
 
 all: $(TARGET)
 
 # Development / test build: the daemon and keygen under the full warning set.
 dev:
-	@$(MAKE) --no-print-directory WARN=full all keygen
+	@$(MAKE) --no-print-directory WARN=full all keygen bot-auth
 
 # utils/keygen.c + bcrypt_pbkdf.[ch] are byte-identical to their irchub
 # copies (self-contained, OpenSSL only).  Not part of `all`: build it where
@@ -113,17 +162,24 @@ dev:
 keygen: utils/keygen
 
 utils/keygen: utils/keygen.c utils/bcrypt_pbkdf.c utils/bcrypt_pbkdf.h
-	$(CC) $(CFLAGS) $(WARNFLAGS) -o $@ utils/keygen.c utils/bcrypt_pbkdf.c -lcrypto
+	$(CC) $(CFLAGS) $(WARNFLAGS) $(HARDEN_CFLAGS) -o $@ utils/keygen.c utils/bcrypt_pbkdf.c -lcrypto $(GC_LDFLAGS) $(HARDEN_LDFLAGS)
+
+# The POSIX bot-auth client / key holder with the same hardening (the Windows
+# build is by hand, see the comment in utils/bot-auth.c).  Not part of `all`.
+bot-auth: utils/bot-auth
+
+utils/bot-auth: utils/bot-auth.c
+	$(CC) $(CFLAGS) $(WARNFLAGS) $(HARDEN_CFLAGS) -o $@ utils/bot-auth.c -lcrypto $(GC_LDFLAGS) $(HARDEN_LDFLAGS)
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $(TARGET) $(OBJS) $(LDFLAGS) $(GC_LDFLAGS)
+	$(CC) $(CFLAGS) -o $(TARGET) $(OBJS) $(LDFLAGS) $(GC_LDFLAGS) $(HARDEN_LDFLAGS)
 	@chmod 700 $(TARGET)
 
 %.o: %.c bot.h cfg_delta.h elf_needs.h pool_rec.h cli_fmt.h field_codec.h utf8_cut.h
-	$(CC) $(CFLAGS) $(WARNFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(WARNFLAGS) $(HARDEN_CFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OBJS) $(TARGET) utils/keygen
+	rm -f $(OBJS) $(TARGET) utils/keygen utils/bot-auth
 
 install:
 	rm -rf $(OBJS) *.c *.h README.md LICENSE Makefile .gitignore .git releases

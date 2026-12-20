@@ -198,6 +198,22 @@ static const char *irc_trailing(const char *params) {
   return t ? t + 2 : params;
 }
 
+/* RIP-1: an overlong server-given nick is stored cut to MAX_MEMBER_NICK - 1
+ * bytes, so our own rename-back echo (old = the full nick) cannot equal it.
+ * It is ours when the stored nick is that cut form, the echo's old nick starts
+ * with it, and the new nick is the one we asked for (target_nick). */
+static bool overlong_echo_is_ours(const bot_state_t *state, const char *old_nick,
+                                  const char *new_nick) {
+  size_t cut = strlen(state->overlong_nick);
+  if (cut != sizeof(state->overlong_nick) - 1 || strlen(old_nick) <= cut)
+    return false;
+  char head[MAX_MEMBER_NICK];
+  memcpy(head, old_nick, cut);
+  head[cut] = '\0';
+  return irc_casecmp(head, state->overlong_nick) == 0 &&
+         irc_casecmp(new_nick, state->target_nick) == 0;
+}
+
 void parser_handle_line(bot_state_t *state, char *line) {
   if (strncmp(line, "PING :", 6) == 0) {
     irc_printf(state, "PONG :%s\r\n", line + 6);
@@ -315,7 +331,6 @@ void parser_handle_line(bot_state_t *state, char *line) {
     strtok_r(params, " ", &saveptr_irc);
     char *refused = strtok_r(NULL, " ", &saveptr_irc);
     if (!refused || (*refused != '#' && *refused != '&')) {
-      state->nick_change_pending = false;
       /* 432 is final for that nick on this server: stop re-sending it every
        * NICK_RETRY_TIME (the server keeps our current nick) until the target
        * changes or the bot reconnects. */
@@ -523,10 +538,13 @@ void parser_handle_line(bot_state_t *state, char *line) {
     if (!nick || !ident || !host || !modes)
       return;
 
-    bool is_op = (strstr(modes, "@") != NULL);
-    /* PREFIX (005) names the halfop / voice symbols this server uses. */
-    bool is_halfop = false, is_voice = false;
+    /* PREFIX (005) names the op / halfop / voice symbols this server uses
+     * (review 2026-12-13 IP-3); '@' when it does not name an op. */
+    bool is_op = false, is_halfop = false, is_voice = false;
     {
+      const char *op = strchr(state->isup.prefix_modes, 'o');
+      is_op = op ? strchr(modes, state->isup.prefix_syms[op - state->isup.prefix_modes]) != NULL
+                 : strchr(modes, '@') != NULL;
       const char *hp = strchr(state->isup.prefix_modes, 'h');
       const char *vp = strchr(state->isup.prefix_modes, 'v');
       if (hp)
@@ -545,9 +563,12 @@ void parser_handle_line(bot_state_t *state, char *line) {
      * nick!ident@host every peer stores in trusted_bots[]. */
     if (irc_casecmp(nick, state->current_nick) == 0) {
       char self_mask[MAX_MASK_LEN];
-      usnprintf(self_mask, sizeof(self_mask), "%s!%s@%s", nick, ident, host);
-      bool pushed = update_own_hostmask(state, self_mask);
-      join_gate_own_mask(state, self_mask, pushed);
+      int sm = usnprintf(self_mask, sizeof(self_mask), "%s!%s@%s", nick, ident, host);
+      /* a cut mask is worse than none: never stored or pushed (review IP-1) */
+      if (sm > 0 && (size_t)sm < sizeof(self_mask)) {
+        bool pushed = update_own_hostmask(state, self_mask);
+        join_gate_own_mask(state, self_mask, pushed);
+      }
     }
 
     chan_t *c = channel_find(state, chan_name);
@@ -614,15 +635,6 @@ void parser_handle_line(bot_state_t *state, char *line) {
       return;
     }
 
-    // Debug: only logged when we actually need op
-    log_message(L_DEBUG, state, "[OP-REQ] trusted_bot_count=%d\n",
-                state->trusted_bot_count);
-    for (int i = 0; i < state->trusted_bot_count; i++) {
-      log_message(L_DEBUG, state, "[OP-REQ] trusted_bots[%d]: %s %s%s\n", i,
-                  bot_who(state, 'b', state->trusted_bots[i].uuid), state->trusted_bots[i].mask,
-                  state->trusted_bots[i].has_pub ? "" : " (no key)");
-    }
-
     time_t now = time(NULL);
     if (c->op_request_pending && (now - c->last_op_request_time < 60)) {
       return;
@@ -646,14 +658,19 @@ void parser_handle_line(bot_state_t *state, char *line) {
     roster_entry_t *helpers[MAX_ROSTER_SIZE];
     int helper_count = 0;
 
-    log_message(L_DEBUG, state, "[OP-REQ] Scanning %d roster entries for trusted ops\n",
-                c->roster_count);
+    /* IP-4 (review 2026-12-13): only an op can help, so only the ops are
+     * looked up among the trusted bots (and logged): not every member, and
+     * not the whole trusted list, on every 315 while we wait for ops. */
+    log_message(L_DEBUG, state,
+                "[OP-REQ] Scanning %d roster entries for trusted ops (%d trusted bots)\n",
+                c->roster_count, state->trusted_bot_count);
     for (int i = 0; i < c->roster_count; i++) {
       roster_entry_t *entry = &c->roster[i];
+      if (!entry->is_op) continue;
       bool is_trusted = auth_is_trusted_bot(state, entry->hostmask, NULL, 0);
-      log_message(L_DEBUG, state, "[OP-REQ] Roster[%d]: nick=%s hostmask=%s is_op=%d is_trusted=%d\n",
-                  i, entry->nick, entry->hostmask, entry->is_op, is_trusted);
-      if (entry->is_op && is_trusted) {
+      log_message(L_DEBUG, state, "[OP-REQ] Op %s (%s): %s\n", entry->nick, entry->hostmask,
+                  is_trusted ? "a trusted bot" : "not a trusted bot");
+      if (is_trusted) {
         if (helper_count < MAX_ROSTER_SIZE) {
           helpers[helper_count++] = entry;
         }
@@ -773,13 +790,11 @@ void parser_handle_line(bot_state_t *state, char *line) {
       } else if (irc_casecmp(dest, state->current_nick) == 0 &&
                  message[0] != '\001') {
         char src_nuh[MAX_MASK_LEN];
-        /* services (NickServ, ChanServ, ...) answer every command with a
-         * NOTICE: that is not a flood from a host (servers carry no '!') */
-        size_t nl = strlen(nick);
-        bool services = nl >= 4 && strcasecmp(nick + nl - 4, "Serv") == 0;
-        if (!services &&
-            usnprintf(src_nuh, sizeof(src_nuh), "%s!%s@%s", nick, user, host) <
-                (int)sizeof(src_nuh))
+        /* IP-2: every client's NOTICE counts, a nick ending in "Serv" too:
+         * the bot uses no services, so ignoring one costs nothing (servers
+         * carry no '!' and never get here) */
+        if (usnprintf(src_nuh, sizeof(src_nuh), "%s!%s@%s", nick, user, host) <
+            (int)sizeof(src_nuh))
           botflood_msg(state, src_nuh);
       }
     }
@@ -828,8 +843,6 @@ void parser_handle_line(bot_state_t *state, char *line) {
         c->roster_count = 0;
         c->i_am_opped = false;
         channel_live_reset(c);
-        usnprintf(state->who_request_channel, sizeof(state->who_request_channel),
-                 "%s", c->name);
         c->last_who_request = time(NULL);
         irc_printf(state, "WHO %s\r\n", c->name);
         chanlive_request(state, c); /* 324 modes and the 367 ban list */
@@ -892,16 +905,22 @@ void parser_handle_line(bot_state_t *state, char *line) {
     }
   } else if (strcmp(command, "QUIT") == 0 && prefix) {
     char *qnick = strtok_r(prefix, "!", &saveptr_irc);
-    if (qnick)
+    if (qnick) {
       chanenf_on_quit(state, qnick);
+      dcc_note_quit(state, qnick);
+    }
   } else if (strcmp(command, "NICK") == 0 && prefix) {
     char *old_nick = strtok_r(prefix, "!", &saveptr_irc);
     char *new_nick = (*params == ':') ? params + 1 : params;
-    if (old_nick && new_nick)
+    new_nick[strcspn(new_nick, " ")] = '\0'; /* "NICK new extra": the nick is one word */
+    if (old_nick && new_nick) {
       chanenf_on_nick(state, old_nick, new_nick);
+      dcc_note_nick(state, old_nick, new_nick, saveptr_irc);
+    }
     bool me = old_nick && new_nick &&
               (irc_casecmp(old_nick, state->current_nick) == 0 ||
-               (state->overlong_nick[0] && irc_casecmp(old_nick, state->overlong_nick) == 0));
+               (state->overlong_nick[0] && irc_casecmp(old_nick, state->overlong_nick) == 0) ||
+               overlong_echo_is_ours(state, old_nick, new_nick));
     if (me && strlen(new_nick) >= sizeof(state->current_nick)) {
       irc_nick_overlong(state, new_nick); /* 10b: never clipped */
     } else if (me) {
@@ -923,8 +942,6 @@ void parser_handle_line(bot_state_t *state, char *line) {
        * present, which is strictly safer to publish than a guessed one.  One
        * WHO per nick change is not sustained traffic. */
       request_own_hostmask(state);
-
-      state->nick_change_pending = false;
       if (irc_casecmp(state->current_nick, state->target_nick) == 0) {
         state->nick_generation_attempt = 0;
       }

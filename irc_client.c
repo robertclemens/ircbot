@@ -244,7 +244,11 @@ void irc_note_registered(bot_state_t *state) {
   if (state->server_blocks[idx].strikes > 0)
     log_message(L_INFO, state, "[BAN] %s accepted us; hold cleared.\n",
                 state->server_list[idx]);
+  /* Keep last_dial: the R| pace gap still counts from this attempt if the
+   * link is dropped quickly (review IC-4). */
+  time_t keep_dial = state->server_blocks[idx].last_dial;
   memset(&state->server_blocks[idx], 0, sizeof(server_block_t));
+  state->server_blocks[idx].last_dial = keep_dial;
 }
 
 void irc_server_block_clear(bot_state_t *state, int idx) {
@@ -327,10 +331,29 @@ static int irc_pick_server(bot_state_t *state, time_t now) {
  * timeout), a fragment was glued onto the next server's first line. */
 static char read_buffer[MAX_BUFFER * 2];
 static int buffer_len = 0;
+/* After an overlong line was dropped: skip bytes up to the next CRLF so the
+ * tail of that line is never parsed as a fresh one (review IC-3). */
+static bool discarding_line = false;
+
+/* First CRLF in buf[0..n), or NULL.  Not strstr: a NUL byte from the server
+ * must not hide the rest (memmem is not in this build's feature set). */
+static char *find_crlf(char *buf, size_t n) {
+  for (size_t i = 0; i + 1 < n; i++) {
+    char *cr = memchr(buf + i, '\r', n - i);
+    if (!cr || (size_t)(cr - buf) + 1 >= n) return NULL;
+    if (cr[1] == '\n') return cr;
+    i = (size_t)(cr - buf);
+  }
+  return NULL;
+}
+#define IRC_IO_TIMEOUT 10 /* s: SO_RCVTIMEO / SO_SNDTIMEO after the dial */
+static unsigned link_gen = 0; /* bumped by every irc_disconnect */
 
 void irc_disconnect(bot_state_t *state) {
   irc_dial_abort(state); /* a dial in flight goes with it */
+  link_gen++;            /* tells a running line loop its link is gone */
   buffer_len = 0;
+  discarding_line = false;
   read_buffer[0] = '\0';
   state->overlong_nick[0] = '\0';
   state->overlong_since = 0;
@@ -522,6 +545,7 @@ int irc_write_raw(bot_state_t *state, const char *buffer, int len) {
   if (!HIDEPINGPONG || !irc_line_is_keepalive(buffer))
     log_raw(state, "[RAW_SEND] ", buffer);
   if (state->is_ssl) {
+    ERR_clear_error(); /* SSL_get_error reads the thread's queue (IC-8) */
     int sent = SSL_write(state->ssl, buffer, len);
     if (sent <= 0) {
       ERR_print_errors_fp(stderr);
@@ -550,8 +574,9 @@ int irc_write_raw(bot_state_t *state, const char *buffer, int len) {
 }
 
 /* Review 16: the IRC dial in flight.  irc_connect picks the server and
- * starts it: each address of each port (the configured one, else 6667 then
- * 6697 with TLS) gets a non-blocking connect, and a TLS port then a
+ * starts it: each address of the server's port (the one the admin stored,
+ * else 6667; IC-6: no 6697 fallback) gets a non-blocking connect, and port
+ * 6697 (TLS) then a
  * non-blocking handshake, both driven from the main loop (irc_dial_fill_fds,
  * irc_dial_process) and bounded per step (irc_dial_tick: 10 s a connect, 15 s TLS).
  * The blocking connect froze the bot up to 10 s per dead address, and the
@@ -691,7 +716,11 @@ void irc_connect(bot_state_t *state) {
    * a new one's is on its way) the old 0..5 s jitter; with no hub link at
    * all a random 0..29 s, so bots of one host that start together do not
    * burst one server.  A new order clears a wait drawn before it. */
-  if (state->hub_count > 0 && !once && jumped < 0 && state->server_count > 0) {
+  /* A bot move (D6, RPL-2) keeps the slot wait and the pace gap: one host's
+   * bots moved to the same server dial a gap apart.  An operator `jump`
+   * stays immediate.  A moved bot's pending slot is kept while it waits. */
+  bool moved = jumped >= 0 && state->jump_why && strcmp(state->jump_why, "move") == 0;
+  if (state->hub_count > 0 && !once && (jumped < 0 || moved) && state->server_count > 0) {
     if (!state->pool_dial_at) {
       int wait = 0;
       if (state->pool_order_known) {
@@ -706,11 +735,22 @@ void irc_connect(bot_state_t *state) {
                                                              : rand() % POOL_NO_ORDER_JITTER;
       }
       state->pool_dial_at = attempt_now + (time_t)wait;
-      if (state->pool_dial_at > attempt_now) return;
+      if (state->pool_dial_at > attempt_now) {
+        if (moved) state->jump_slot1 = jumped + 1;
+        return;
+      }
     } else if (attempt_now < state->pool_dial_at) {
+      if (moved) state->jump_slot1 = jumped + 1;
       return;
     }
     state->pool_dial_at = 0;
+  }
+  if (moved && state->hub_count > 0 && state->pool_order_known && state->pool_order.gap > 0) {
+    const server_block_t *mb = &state->server_blocks[jumped];
+    if (mb->last_dial && attempt_now - mb->last_dial < state->pool_order.gap) {
+      state->jump_slot1 = jumped + 1; /* the pace gap: try again at the next tick */
+      return;
+    }
   }
   int pick = once ? -1 : jumped >= 0 ? jumped : irc_pick_server(state, attempt_now);
   if (pick < 0 && !once) {
@@ -766,17 +806,18 @@ void irc_connect(bot_state_t *state) {
   }
   if (port_from_config && !*port_from_config) port_from_config = NULL;
 
-  // If port specified: only try that port. Otherwise try 6667, then 6697
+  /* IC-6: the admin's port, else 6667; never another port behind it */
   memset(g_dial.ports, 0, sizeof(g_dial.ports));
   if (port_from_config) {
     usnprintf(g_dial.port_cfg, sizeof(g_dial.port_cfg), "%s", port_from_config);
     g_dial.ports[0] = g_dial.port_cfg;
   } else {
     g_dial.ports[0] = "6667";
-    g_dial.ports[1] = "6697";
   }
   if (strlen(host) >= sizeof(g_dial.host)) { /* > POOL_HOST_MAX: never from a valid entry */
     log_message(L_INFO, state, "[WARN] Server name too long; skipped.\n");
+    /* move on, or irc_pick_server picks this same slot every attempt (IC-5) */
+    if (!once) state->current_server_index++;
     return;
   }
   memcpy(g_dial.host, host, strlen(host) + 1);
@@ -890,6 +931,7 @@ static void dial_connected(bot_state_t *state) {
 
 /* One non-blocking step of the TLS handshake. */
 static void dial_tls_step(bot_state_t *state) {
+  ERR_clear_error();
   int r = SSL_connect(state->ssl);
   if (r == 1) {
     log_message(L_INFO, state, "[INFO] Secure TLS connection established.\n");
@@ -902,7 +944,7 @@ static void dial_tls_step(bot_state_t *state) {
     g_dial.want_read = err == SSL_ERROR_WANT_READ;
     return;
   }
-  log_message(L_INFO, state, "[INFO] SSL handshake failed. Trying insecure.\n");
+  log_message(L_INFO, state, "[INFO] SSL handshake failed; not trying further ports.\n");
   dial_drop(state);
   g_dial.ai = NULL; /* as before: a failed TLS port is not tried further */
   dial_next(state);
@@ -911,8 +953,16 @@ static void dial_tls_step(bot_state_t *state) {
 /* Up: back to a blocking socket (the reads and writes are as before) and
  * the registration goes out. */
 static void dial_up(bot_state_t *state, bool tls) {
+  state->nick_generation_attempt = 0; /* a new link starts the alternates over */
   int sockfd = g_dial.fd;
   fcntl(sockfd, F_SETFL, g_dial.flags);
+  /* Blocking again, but bounded: a peer that stalls mid-record or stops
+   * reading must not freeze the whole loop.  A timed-out read surfaces as
+   * EAGAIN / SSL_ERROR_WANT_READ (kept, the loop comes back); a timed-out
+   * write is an error and drops the link. */
+  struct timeval io_tv = {IRC_IO_TIMEOUT, 0};
+  (void)setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv));
+  (void)setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv));
   g_dial.fd = -1;
   g_dial.tls = false;
   if (g_dial.res) freeaddrinfo(g_dial.res);
@@ -988,15 +1038,26 @@ void irc_dial_abort(bot_state_t *state) {
 void irc_handle_read(bot_state_t *state) {
   if (buffer_len >= (int)(sizeof(read_buffer) - 1)) {
       log_message(L_INFO, state, "[WARN] Receive buffer full (line too long). Flushing buffer.\n");
-      buffer_len = 0;
+      /* keep a trailing CR: the CRLF may straddle this read */
+      buffer_len = (read_buffer[sizeof(read_buffer) - 2] == '\r') ? 1 : 0;
+      read_buffer[0] = '\r';
+      discarding_line = true;
   }
 
   ssize_t bytes_read;
   if (state->is_ssl) {
+    ERR_clear_error(); /* SSL_get_error reads the thread's queue (IC-8) */
     bytes_read = SSL_read(state->ssl, read_buffer + buffer_len,
                           (int)(sizeof(read_buffer) - (size_t)buffer_len - 1));
     if (bytes_read <= 0) {
+      int saved_errno = errno;
       int ssl_err = SSL_get_error(state->ssl, (int)bytes_read);
+      /* SO_RCVTIMEO expiry: WANT_READ, or SYSCALL with EAGAIN on older libs */
+      if (ssl_err == SSL_ERROR_SYSCALL && bytes_read < 0 &&
+          IO_WOULD_BLOCK(saved_errno)) {
+        ERR_clear_error();
+        return;
+      }
       if (ssl_err != SSL_ERROR_WANT_READ && ssl_err != SSL_ERROR_WANT_WRITE) {
         if (ssl_err != SSL_ERROR_ZERO_RETURN) ERR_print_errors_fp(stderr);
         irc_disconnect(state);
@@ -1016,16 +1077,46 @@ void irc_handle_read(bot_state_t *state) {
 
   buffer_len += (int)bytes_read;
   read_buffer[buffer_len] = '\0';
-  state->last_pong_time = time(NULL);
+
+  if (discarding_line) {
+    char *crlf = find_crlf(read_buffer, (size_t)buffer_len);
+    if (!crlf) {
+      /* still inside the overlong line: drop it, keep only a trailing CR */
+      buffer_len = (read_buffer[buffer_len - 1] == '\r') ? 1 : 0;
+      read_buffer[0] = '\r';
+      read_buffer[buffer_len] = '\0';
+      return;
+    }
+    int cut = (int)(crlf - read_buffer) + 2;
+    memmove(read_buffer, read_buffer + cut, (size_t)(buffer_len - cut));
+    buffer_len -= cut;
+    read_buffer[buffer_len] = '\0';
+    discarding_line = false;
+  }
 
   char *line_start = read_buffer;
   char *line_end;
 
-  while ((line_end = strstr(line_start, "\r\n")) != NULL) {
+  /* find_crlf over the bytes read, not strstr: a NUL from the server must not
+   * hide every later CRLF (review IC-3).  A line holding a NUL is parsed up to it. */
+  while (line_start < read_buffer + buffer_len &&
+         (line_end = find_crlf(line_start,
+                               (size_t)(read_buffer + buffer_len - line_start))) != NULL) {
     *line_end = '\0';
+    /* liveness: a complete line, not bare bytes (review RIC-B2) */
+    state->last_pong_time = time(NULL);
     if (!HIDEPINGPONG || !irc_line_is_keepalive(line_start))
       log_raw(state, "[RAW_RECV] ", line_start);
+    unsigned gen = link_gen;
     parser_handle_line(state, line_start);
+    if (gen != link_gen) {
+      /* A handler tore the link down (wrong-network hold, jump): the rest
+       * of this batch belongs to the old link. irc_disconnect reset the
+       * buffer already. */
+      buffer_len = 0;
+      read_buffer[0] = '\0';
+      return;
+    }
     line_start = line_end + 2;
   }
 
@@ -1082,7 +1173,7 @@ void irc_check_status(bot_state_t *state) {
     return;
   }
 
-  /* Registration watchdog.  Any received byte refreshes last_pong_time, and
+  /* Registration watchdog.  A complete received line refreshes last_pong_time, and
    * a server answers an unregistered client's PING (451 or PONG), so without
    * this a link that never reaches 001 is held open forever, off IRC. */
   if (!(state->status & S_AUTHED) &&
@@ -1118,27 +1209,28 @@ void irc_check_status(bot_state_t *state) {
   if (state->status & S_AUTHED) {
     netcheck_tick(state);
     if (!(state->status & S_CONNECTED)) return; /* the check dropped this link */
-    channel_manager_check_joins(state);
-    
-    if (!state->nick_change_pending) {
-      if (irc_casecmp(state->current_nick, state->target_nick) != 0 &&
-          irc_casecmp(state->nick_refused, state->target_nick) != 0) {
-        if (now - state->nick_release_time > NICK_TAKE_TIME) {
-          if (now - state->last_nick_attempt > NICK_RETRY_TIME) {
-            log_message(L_INFO, state,
-                        "[INFO] Attempting to reclaim primary nick '%s'.\n",
-                        state->target_nick);
-            irc_attempt_nick_change(state, state->target_nick);
-          }
-        } else {
+    /* channel_manager_check_joins() runs once per tick from the main loop,
+     * right after this function (review 2026-12-13 MN-4). */
+
+    if (irc_casecmp(state->current_nick, state->target_nick) != 0 &&
+        irc_casecmp(state->nick_refused, state->target_nick) != 0) {
+      if (now - state->nick_release_time > NICK_TAKE_TIME) {
+        if (now - state->last_nick_attempt > NICK_RETRY_TIME) {
           log_message(L_INFO, state,
-                      "[INFO] Nick reclaim on hold. %lld seconds remaining.\n",
-                      (long long)(NICK_TAKE_TIME - (now - state->nick_release_time)));
+                      "[INFO] Attempting to reclaim primary nick '%s'.\n",
+                      state->target_nick);
+          irc_attempt_nick_change(state, state->target_nick);
+        }
+      } else {
+        /* once per hold, not once per loop tick (review 2026-12-13 IC-7) */
+        static time_t hold_logged_for = 0;
+        if (hold_logged_for != state->nick_release_time) {
+          hold_logged_for = state->nick_release_time;
+          log_message(L_INFO, state,
+                      "[INFO] Nick reclaim on hold for %d seconds.\n",
+                      (int)NICK_TAKE_TIME);
         }
       }
-    } else {
-      log_message(L_INFO, state,
-                  "[INFO] Nick reclaim skipped: nick change pending.\n");
     }
   }
 }
@@ -1188,18 +1280,15 @@ void irc_generate_new_nick(bot_state_t *state) {
   if (base_len == 0)
     usnprintf(base_nick, sizeof(base_nick), "bot");
 
-  if (attempt < num_special_chars) {
+  /* Every alternate refused: wrap around and send the first again, so
+   * registration is never left silent until the timeout (review 2026-12-13
+   * IC-9).  dial_up() starts each link from 0. */
+  if (attempt >= num_special_chars + 10) attempt = 0;
+  if (attempt < num_special_chars)
     usnprintf(new_nick, MAX_NICK, "%s%c", base_nick, nick_append_chars[attempt]);
-  } else {
-    int numeric_attempt = attempt - num_special_chars;
-    if (numeric_attempt < 10) {
-      usnprintf(new_nick, MAX_NICK, "%s%d", base_nick, numeric_attempt);
-    } else {
-      state->nick_generation_attempt = 0;
-      return;
-    }
-  }
+  else
+    usnprintf(new_nick, MAX_NICK, "%s%d", base_nick, attempt - num_special_chars);
   usnprintf(state->current_nick, sizeof(state->current_nick), "%s", new_nick);
-  state->nick_generation_attempt++;
+  state->nick_generation_attempt = attempt + 1;
   irc_attempt_nick_change(state, new_nick);
 }

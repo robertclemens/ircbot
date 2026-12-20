@@ -14,6 +14,13 @@ chan_t *channel_add(bot_state_t *state, const char *name) {
     log_message(L_INFO, state, "[CHAN] Not a channel name, not added\n");
     return NULL;
   }
+  /* A name whose escaped form is over the c| / C| field cap would be written
+   * and then dropped at the next load (review RCG-4). */
+  char esc_chk[MAX_CHAN];
+  if (!field_escape(name, esc_chk, sizeof(esc_chk))) {
+    log_message(L_INFO, state, "[CHAN] Name too long once escaped, not added\n");
+    return NULL;
+  }
   /* The hub holds at most this many channel rows (tombstones included); each
    * chan_t is large, so an uncapped list let one config frame use up memory. */
   if (state->chan_count >= CFG_MAX_CHANNELS) {
@@ -226,7 +233,7 @@ static const char *chan_state_token(bot_state_t *state, const chan_t *c, char *o
   }
   const char *why = !(state->status & S_AUTHED) ? "noirc"
                     : c->join_disabled           ? "disabled"
-                    : !join_gate_ready(state)    ? "gate"
+                    : !(state->join_gate_open || !state->join_gate_since) ? "gate"
                     : c->out_why[0]              ? c->out_why
                                                  : "joining";
   usnprintf(out, cap, "-%s:%s", field_esc_tmp(c->name), why);
@@ -253,7 +260,7 @@ void chan_state_tick(bot_state_t *state) {
   buf[0] = '\0';
   for (chan_t *c = state->chanlist; c != NULL; c = c->next) {
     if (!c->is_managed) continue;
-    char tok[MAX_CHAN + CHAN_STATE_WHY_MAX + 3];
+    char tok[3 * MAX_CHAN + CHAN_STATE_WHY_MAX + 3]; /* an escaped name is up to 3x (CH-1) */
     chan_state_token(state, c, tok, sizeof(tok));
     size_t tl = strlen(tok);
     /* room for this token, its comma and a ",…+NNN" tail */
@@ -369,9 +376,9 @@ chan_req_kind_t chan_req_kind_from_token(const char *tok) {
 
 /* One trusted bot per attempt, advancing each time so a bot that is offline
  * or unhelpful does not absorb every retry.  Returns false when the roster is
- * empty or none of the entries yields a usable nick. */
-/* why: logged; irc_only: PRIVMSG even with a hub link (a failback because
- * the hub did not get it done). */
+ * empty or none of the entries yields a usable nick.  why: logged; irc_only:
+ * PRIVMSG even with a hub link (a failback because the hub did not get it
+ * done). */
 static bool chan_access_fallback(bot_state_t *state, chan_req_kind_t kind,
                                  const char *channel, const char *why, bool irc_only) {
   if (state->trusted_bot_count <= 0)
@@ -383,7 +390,8 @@ static bool chan_access_fallback(bot_state_t *state, chan_req_kind_t kind,
 
     char tb_nick[MAX_NICK];
     auth_trusted_bot_nick(&state->trusted_bots[idx], tb_nick);
-    if (tb_nick[0] == '\0')
+    /* a standalone bot's admin pattern ("bot*!*@h") is not a nick (AU-1) */
+    if (tb_nick[0] == '\0' || strpbrk(tb_nick, "*?"))
       continue;
     /* Our own record may be in the roster; asking ourselves achieves nothing. */
     if (state->current_nick[0] != '\0' &&
@@ -568,6 +576,11 @@ bool chan_own_op_request(bot_state_t *state, chan_t *c) {
  * explains why not USERHOST).  id "" = a ~B2 invite. */
 void invite_check_start(bot_state_t *state, const char *id, const char *chan, const char *nick,
                         const char *mask, const char *user) {
+  if (!nick || !is_rfc_nick(nick) || strlen(nick) >= MAX_MEMBER_NICK) {
+    log_message(L_INFO, state, "[INVITE] Not inviting: not a nick\n");
+    if (id && id[0]) chan_done_send(state, id, false, "bad nick");
+    return;
+  }
   invite_check_t *slot = NULL;
   for (int i = 0; i < INVITE_CHECKS && !slot; i++)
     if (!state->invite_checks[i].active) slot = &state->invite_checks[i];
@@ -607,7 +620,6 @@ void invite_check_who(bot_state_t *state, const char *nick, const char *ident, c
   for (int i = 0; i < INVITE_CHECKS; i++) {
     invite_check_t *k = &state->invite_checks[i];
     if (!k->active || irc_casecmp(k->nick, nick) != 0) continue;
-    k->seen = true;
     chan_t *c = channel_find(state, k->chan);
     if (!c || c->status != C_IN || !c->i_am_opped)
       invite_check_close(state, k, false, "not opped there");
@@ -624,7 +636,7 @@ void invite_check_who(bot_state_t *state, const char *nick, const char *ident, c
 void invite_check_end(bot_state_t *state, const char *nick) {
   for (int i = 0; i < INVITE_CHECKS; i++) {
     invite_check_t *k = &state->invite_checks[i];
-    if (k->active && !k->seen && irc_casecmp(k->nick, nick) == 0)
+    if (k->active && irc_casecmp(k->nick, nick) == 0)
       invite_check_close(state, k, false, "the nick is not on IRC");
   }
 }
@@ -830,15 +842,13 @@ void chan_access_accept_key(bot_state_t *state, const char *channel,
 
 /* ---- K|: learned channel state ------------------------------------------ */
 void chan_key_refresh(chan_t *c) {
+  /* a shorter key must not leave the old key's tail behind the NUL (CH-4) */
+  secure_wipe(c->key, sizeof(c->key));
   usnprintf(c->key, sizeof(c->key), "%s", c->l_ts > c->timestamp ? c->lkey : c->ckey);
 }
 
-static bool learned_key_ok(const char *k) {
-  if (strlen(k) >= MAX_KEY) return false;
-  for (const unsigned char *p = (const unsigned char *)k; *p; p++)
-    if (*p <= 0x20 || *p == ',' || *p == '|' || *p >= 0x7f) return false;
-  return true;
-}
+/* the one key check (CG-2); "" = the key was taken off */
+static bool learned_key_ok(const char *k) { return chan_key_valid(k); }
 
 bool chan_learn(chan_t *c, const char *key, int modes) {
   if (!key || !learned_key_ok(key)) return false;
@@ -860,7 +870,7 @@ void chan_learned_forget(chan_t *c) {
 }
 
 bool chan_learned_ingest(bot_state_t *state, const char *body) {
-  char buf[MAX_CHAN + MAX_KEY + 48];
+  char buf[CHAN_K_LINE_MAX];
   if (!body || strlen(body) >= sizeof(buf)) return false;
   usnprintf(buf, sizeof(buf), "%s", body);
   bool ok = false;

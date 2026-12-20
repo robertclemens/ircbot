@@ -24,14 +24,14 @@ static bool uuid_shape(const char *u) {
   for (int i = 0; i < 36; i++) {
     if (i == 8 || i == 13 || i == 18 || i == 23) {
       if (u[i] != '-') return false;
-    } else if (!isxdigit((unsigned char)u[i])) {
-      return false;
+    } else if (!((u[i] >= '0' && u[i] <= '9') || (u[i] >= 'a' && u[i] <= 'f'))) {
+      return false; /* lower case only: lookups are case-sensitive (AC-6) */
     }
   }
   return true;
 }
 
-bool access_flags_canon(const char *in, char *out, size_t cap) {
+static bool access_flags_canon(const char *in, char *out, size_t cap) {
   if (!in || !out || cap < USER_FLAGS_MAX + 1) return false;
   bool have[sizeof(k_flag_letters)] = {false};
   for (const char *p = in; *p; p++) {
@@ -50,7 +50,8 @@ bool access_flags_canon(const char *in, char *out, size_t cap) {
  * hub_uflags_edit). */
 bool access_flags_edit(const char *cur, const char *spec, char *out, size_t cap) {
   if (!spec || !spec[0] || cap < USER_FLAGS_MAX + 1) return false;
-  if (!strchr(spec, '-'))
+  /* a sign after position 0 ("+c+u", "+c-u") is an edit, not a replacement */
+  if (!strchr(spec, '-') && !strchr(spec + 1, '+'))
     return access_flags_canon(spec[0] == '+' ? spec + 1 : spec, out, cap) &&
            (spec[0] != '+' || spec[1]);
   char work[USER_FLAGS_MAX + 1];
@@ -78,7 +79,7 @@ bool access_flags_edit(const char *cur, const char *spec, char *out, size_t cap)
 }
 
 /* Newer stamp wins; a tie keeps the fewer rights (irchub hub_uflags_accepts). */
-bool access_flags_accepts(time_t in_ts, const char *in, time_t cur_ts, const char *cur) {
+static bool access_flags_accepts(time_t in_ts, const char *in, time_t cur_ts, const char *cur) {
   if (in_ts != cur_ts) return in_ts > cur_ts;
   bool ia = strchr(in, 'a') != NULL, ca = strchr(cur, 'a') != NULL;
   if (ia != ca) return !ia;
@@ -88,18 +89,10 @@ bool access_flags_accepts(time_t in_ts, const char *in, time_t cur_ts, const cha
 }
 
 bool access_chan_name_ok(const char *chan) {
-  if (!chan || !chan[0]) return false;
-  if (strcmp(chan, "*") == 0) return true;
-  size_t n = strlen(chan);
-  if ((chan[0] != '#' && chan[0] != '&') || n < 2 || n >= MAX_CHAN) return false;
-  for (const char *p = chan; *p; p++) {
-    unsigned char c = (unsigned char)*p;
-    if (c <= 0x20 || c == 0x7f || c == ',' || c == '|' || c == ':') return false;
-  }
-  return true;
+  return chan && (strcmp(chan, "*") == 0 || valid_chan_name(chan, strlen(chan)));
 }
 
-uflag_record_t *access_uflag_find(bot_state_t *state, const char *uuid) {
+static uflag_record_t *access_uflag_find(bot_state_t *state, const char *uuid) {
   for (int i = 0; i < state->uflag_record_count; i++)
     if (strcmp(state->uflag_records[i].uuid, uuid) == 0) return &state->uflag_records[i];
   return NULL;
@@ -138,6 +131,18 @@ bool access_uflag_put(bot_state_t *state, const char *uuid, const char *flags, t
 bool access_uchan_put(bot_state_t *state, const char *uuid, const char *chan, bool active,
                       time_t ts) {
   if (!uuid_shape(uuid) || !access_chan_name_ok(chan) || ts <= 0) return false;
+  {
+    /* the record must format inside CFG_UC_LINE_MAX, as serialize needs (RCG-4) */
+    uchan_record_t probe;
+    memset(&probe, 0, sizeof(probe));
+    usnprintf(probe.uuid, sizeof(probe.uuid), "%s", uuid);
+    usnprintf(probe.chan, sizeof(probe.chan), "%s", chan);
+    probe.is_active = active;
+    probe.timestamp = ts;
+    char l[CFG_UC_LINE_MAX];
+    int w = access_format_uchan(&probe, l, sizeof(l));
+    if (w <= 0 || w >= (int)sizeof(l)) return false;
+  }
   uchan_record_t *r = access_uchan_find(state, uuid, chan);
   if (!r) {
     if (state->uchan_record_count >= MAX_CHAN_BINDS) {
@@ -211,32 +216,45 @@ static int split_pipes(char *v, char **f, int max) {
   return n;
 }
 
+/* A stamp: 1..18 plain digits (as chancfg's parse_ll), never atoll's undefined
+ * overflow or trailing junk (review AC-2). */
+static bool access_parse_ts(const char *s, time_t *out) {
+  size_t n = strlen(s);
+  if (n == 0 || n > 18) return false;
+  long long v = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (s[i] < '0' || s[i] > '9') return false;
+    v = v * 10 + (s[i] - '0');
+  }
+  *out = (time_t)v;
+  return true;
+}
+
 /* One record body (after "uf|" / "uc|"), kind 'f' or 'c' (irchub
  * hub_access_ingest). */
-bool access_ingest(bot_state_t *state, char kind, const char *body, bool need_user,
+bool access_ingest(bot_state_t *state, char kind, const char *body,
                    bool *changed) {
   if (changed) *changed = false;
   char v[CFG_UC_LINE_MAX];
-  if (!body || strlen(body) >= sizeof(v)) return false;
-  memcpy(v, body, strlen(body) + 1);
-  size_t vl = strlen(v);
+  size_t bl = body ? strlen(body) : 0;
+  if (!body || bl >= sizeof(v)) return false;
+  memcpy(v, body, bl + 1);
+  size_t vl = bl;
   while (vl > 0 && (v[vl - 1] == '\n' || v[vl - 1] == '\r')) v[--vl] = '\0';
   char *f[6];
   int n = split_pipes(v, f, 6);
-  if (need_user) {
-    bool known = false;
-    for (int i = 0; i < state->user_record_count && !known; i++)
-      known = strcmp(state->user_records[i].uuid, f[0]) == 0;
-    if (!known) return false;
-  }
   bool ok;
   if (kind == 'f') {
     if (n != 3) return false;
-    ok = access_uflag_put(state, f[0], f[1], (time_t)atoll(f[2]));
+    time_t fts;
+    if (!access_parse_ts(f[2], &fts)) return false;
+    ok = access_uflag_put(state, f[0], f[1], fts);
   } else {
     if (n != 4 || (strcmp(f[2], "add") != 0 && strcmp(f[2], "del") != 0)) return false;
     field_unescape_inplace(f[1]);
-    ok = access_uchan_put(state, f[0], f[1], f[2][0] == 'a', (time_t)atoll(f[3]));
+    time_t cts;
+    if (!access_parse_ts(f[3], &cts)) return false;
+    ok = access_uchan_put(state, f[0], f[1], f[2][0] == 'a', cts);
   }
   if (changed) *changed = ok;
   return true;
@@ -357,7 +375,25 @@ time_t access_next_ts(bot_state_t *state, const char *uuid) {
 
 /* An oper binding change the U10 way (irchub hub_access_chan_change).  The
  * number of records written, -1 when the table is full. */
+static int access_chan_change_run(bot_state_t *state, const char *uuid, bool add,
+                                  const char *chan);
+
 int access_chan_change(bot_state_t *state, const char *uuid, bool add, const char *chan) {
+  /* All or nothing: a put that fails half way (table full) must not leave the
+   * earlier rows changed in memory, unsaved and unpushed (review AC-1). */
+  static uchan_record_t snap[MAX_CHAN_BINDS];
+  int snap_n = state->uchan_record_count;
+  memcpy(snap, state->uchan_records, sizeof(uchan_record_t) * (size_t)snap_n);
+  int r = access_chan_change_run(state, uuid, add, chan);
+  if (r < 0) {
+    memcpy(state->uchan_records, snap, sizeof(uchan_record_t) * (size_t)snap_n);
+    state->uchan_record_count = snap_n;
+  }
+  return r;
+}
+
+static int access_chan_change_run(bot_state_t *state, const char *uuid, bool add,
+                                  const char *chan) {
   time_t ts = access_next_ts(state, uuid);
   bool star = strcmp(chan, "*") == 0;
   int n = 0;

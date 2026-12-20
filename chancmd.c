@@ -52,7 +52,15 @@ static chan_t *find_chan(bot_state_t *state, const char *nick, const char *name)
 
 /* --- chanmode ------------------------------------------------------------- */
 
-static bool key_ok(const char *k) {
+/* Also used by the join command (commands.c, review 2026-12-13 CM-5). */
+/* The one channel-key check (review 2026-12-13 CG-2): a typed key, a key
+ * seen on IRC (channel.c), a c| line from the hub (hub_client.c) and a c|
+ * line in the config file all pass it, so a stored key never holds the
+ * field or line separators and is saved unescaped.  chan_key_valid also
+ * takes "" (no key). */
+bool chan_key_valid(const char *k) { return k && (!k[0] || chancmd_key_ok(k)); }
+
+bool chancmd_key_ok(const char *k) {
   size_t n = strlen(k);
   if (n == 0 || n >= MAX_KEY)
     return false;
@@ -78,6 +86,19 @@ static bool parse_modes(const char *modes, char **args, int nargs, char *stored,
   bool plus_s = false, plus_p = false;
   *key = NULL;
   *key_clear = false;
+  /* CK-3: `-k` takes an argument (the old key, as IRC clients type it) only
+   * when there is exactly one more argument than +k / +l need; it is ignored
+   * (the bot clears whatever key is set).  So `-k+l 5` is limit 5 and
+   * `-k+l old 5` is too. */
+  int need = 0;
+  bool add_pre = true;
+  for (const char *m = modes; *m; m++) {
+    if (*m == '+' || *m == '-')
+      add_pre = *m == '+';
+    else if (add_pre && (*m == 'k' || *m == 'l'))
+      need++;
+  }
+  bool minus_k_arg = nargs == need + 1;
   bool adding = true;
   for (const char *m = modes; *m; m++) {
     if (*m == '+' || *m == '-') {
@@ -107,13 +128,15 @@ static bool parse_modes(const char *modes, char **args, int nargs, char *stored,
     if (adding && *m == 'p') plus_p = true;
     if (*m == 'k') {
       if (adding) {
-        if (ai >= nargs || !key_ok(args[ai])) {
+        if (ai >= nargs || !chancmd_key_ok(args[ai])) {
           usnprintf(err, err_size, "+k needs a key (1..%d bytes, no space, comma or control character)", MAX_KEY - 1);
           return false;
         }
         *key = args[ai++];
       } else {
         *key_clear = true;
+        if (minus_k_arg && ai < nargs)
+          ai++; /* the old key: not needed */
       }
     } else if (*m == 'l' && adding) {
       char *end;
@@ -204,11 +227,13 @@ void chancmd_chanmode(bot_state_t *state, const char *nick,
     return;
   }
 
-  /* An admin's key is c|'s (compared with the key in use, learned or not). */
+  /* An admin's key is c|'s (compared with c|'s own key, learned or not). */
   bool key_changed = false;
   char old_key[MAX_KEY];
   usnprintf(old_key, sizeof(old_key), "%s", c->ckey);
-  if (key && strcmp(c->key, key) != 0) {
+  /* vs c|'s own key, not the key in use: an admin's +k X equal to the learned
+   * key must still become the stored one (review CK-2) */
+  if (key && (strcmp(c->ckey, key) != 0 || c->l_ts > c->timestamp)) {
     usnprintf(c->ckey, sizeof(c->ckey), "%s", key);
     key_changed = true;
   } else if (key_clear && (c->key[0] || c->ckey[0])) {
@@ -240,7 +265,8 @@ void chancmd_chanmode(bot_state_t *state, const char *nick,
                       "not opped there.\r\n", nick, c->name,
                stored[0] ? stored : "network default");
   }
-  if (strchr(stored, 'l') && chancfg_get(state, c, CS_DYNAMICLIMIT))
+  /* parse_modes appends an argument only for an active +l. */
+  if (strchr(stored, ' ') && chancfg_get(state, c, CS_DYNAMICLIMIT))
     say(state, nick, "Warning: +dynamiclimit is on and overrides the fixed limit.");
 }
 
@@ -411,9 +437,19 @@ void chancmd_ban_add(bot_state_t *state, const char *nick,
                      const user_record_t *who, char *args) {
   if (refused(state, nick, "+ban"))
     return;
-  char *save = NULL;
-  char *chan = args ? strtok_r(args, " ", &save) : NULL;
-  char *mask = chan ? strtok_r(NULL, " ", &save) : NULL;
+  /* Two words and "the rest", split by hand: strtok_r's saveptr is opaque in
+   * POSIX, so the remainder is not read from it (review 2026-12-13 CK-4). */
+  char *save = args ? args : NULL;
+  char *chan = NULL, *mask = NULL;
+  for (int w = 0; w < 2 && save; w++) {
+    while (*save == ' ') save++;
+    if (!*save) break;
+    char *word = save;
+    save += strcspn(save, " ");
+    if (*save) *save++ = '\0';
+    if (w == 0) chan = word;
+    else mask = word;
+  }
   if (!mask) {
     say(state, nick, "Syntax: +ban <#channel|*> <nick!user@host> [<minutes>|perm] [sticky] [reason]");
     return;
@@ -449,6 +485,12 @@ void chancmd_ban_add(bot_state_t *state, const char *nick,
         expires = time(NULL) + (time_t)mins * 60;
         p += wl;
       }
+    }
+    /* A first word that starts with a digit but is no duration ("60m",
+     * "1440000") was meant as one: refuse, never a silent permanent ban (CK-1). */
+    if (p == rest && p[0] >= '0' && p[0] <= '9') {
+      say(state, nick, "Error: minutes must be 1..525600 or perm (whole number, no suffix).");
+      return;
     }
   }
   while (*p == ' ')
@@ -496,9 +538,19 @@ void chancmd_ban_del(bot_state_t *state, const char *nick,
                      const user_record_t *who, char *args) {
   if (refused(state, nick, "-ban"))
     return;
-  char *save = NULL;
-  char *chan = args ? strtok_r(args, " ", &save) : NULL;
-  char *mask = chan ? strtok_r(NULL, " ", &save) : NULL;
+  /* Two words and "the rest", split by hand: strtok_r's saveptr is opaque in
+   * POSIX, so the remainder is not read from it (review 2026-12-13 CK-4). */
+  char *save = args ? args : NULL;
+  char *chan = NULL, *mask = NULL;
+  for (int w = 0; w < 2 && save; w++) {
+    while (*save == ' ') save++;
+    if (!*save) break;
+    char *word = save;
+    save += strcspn(save, " ");
+    if (*save) *save++ = '\0';
+    if (w == 0) chan = word;
+    else mask = word;
+  }
   if (!mask) {
     say(state, nick, "Syntax: -ban <#channel|*> <nick!user@host>");
     return;

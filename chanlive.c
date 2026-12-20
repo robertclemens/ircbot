@@ -156,8 +156,13 @@ static void isupport_token(bot_state_t *state, const char *tok) {
     if (neg) { is->nicklen = NICKLEN_DEFAULT; return; }
     if (all_digits(val, vl)) {
       long v = strtol(val, NULL, 10);
-      if (v >= 1)
+      if (v >= 1) {
         is->nicklen = (int)v;
+        if (v > MAX_MEMBER_NICK - 1)
+          log_message(L_INFO, state,
+                      "[WARN] Server NICKLEN %ld exceeds the %d this bot tracks; longer "
+                      "nicks are not enforced\n", v, MAX_MEMBER_NICK - 1);
+      }
     }
   } else if (nl == 6 && strncmp(tok, "PREFIX", 6) == 0) {
     if (neg) {
@@ -222,7 +227,7 @@ void isupport_parse(bot_state_t *state, char *params) {
   }
 }
 
-bool isupport_is_prefix_mode(const bot_state_t *state, char m) {
+static bool isupport_is_prefix_mode(const bot_state_t *state, char m) {
   return m != '\0' && strchr(state->isup.prefix_modes, m) != NULL;
 }
 
@@ -250,7 +255,7 @@ int isupport_ban_cap(const bot_state_t *state) {
 
 /* --- live modes ---------------------------------------------------------- */
 
-uint64_t chan_live_bit(char letter) {
+static uint64_t chan_live_bit(char letter) {
   if (letter >= 'a' && letter <= 'z')
     return (uint64_t)1 << (letter - 'a');
   if (letter >= 'A' && letter <= 'Z')
@@ -289,7 +294,7 @@ void channel_live_reset(chan_t *c) {
   c->topic_known = false;
 }
 
-void chanlive_ban_add(bot_state_t *state, chan_t *c, const char *mask,
+static void chanlive_ban_add(bot_state_t *state, chan_t *c, const char *mask,
                       const char *setter, time_t when) {
   size_t ml = mask ? strlen(mask) : 0;
   if (ml == 0 || ml >= MAX_MASK_LEN)
@@ -323,11 +328,13 @@ void chanlive_ban_add(bot_state_t *state, chan_t *c, const char *mask,
   live_ban_t *b = &c->bans[c->ban_count++];
   b->mask = copy;
   b->when = when;
+  b->enf_check = true; /* CE-7: a new ban is globbed against every member */
+  b->enf_retry = false;
   usnprintf(b->setter, sizeof(b->setter), "%.*s", (int)sizeof(b->setter) - 1,
            setter ? setter : "");
 }
 
-void chanlive_ban_del(chan_t *c, const char *mask) {
+static void chanlive_ban_del(chan_t *c, const char *mask) {
   for (int i = 0; i < c->ban_count; i++) {
     if (irc_casecmp(c->bans[i].mask, mask) == 0) {
       free(c->bans[i].mask);
@@ -337,18 +344,18 @@ void chanlive_ban_del(chan_t *c, const char *mask) {
   }
 }
 
-void chanlive_ban_list_end(chan_t *c) {
+static void chanlive_ban_list_end(chan_t *c) {
   if (!c->ban_list_open)
     ban_free_all(c); /* 368 with no 367: the list is empty */
   c->ban_list_open = false;
   c->ban_list_known = true;
 }
 
-static roster_entry_t *roster_by_nick(chan_t *c, const char *nick) {
+int chan_roster_index(const chan_t *c, const char *nick) {
   for (int i = 0; i < c->roster_count; i++)
     if (irc_casecmp(c->roster[i].nick, nick) == 0)
-      return &c->roster[i];
-  return NULL;
+      return i;
+  return -1;
 }
 
 void chanlive_apply(bot_state_t *state, chan_t *c, const char *modes,
@@ -399,7 +406,8 @@ void chanlive_apply(bot_state_t *state, chan_t *c, const char *modes,
         c->live_limit = 0;
       }
     } else if (isupport_is_prefix_mode(state, ch)) {
-      roster_entry_t *r = a ? roster_by_nick(c, a) : NULL;
+      int ri = a ? chan_roster_index(c, a) : -1;
+    roster_entry_t *r = ri < 0 ? NULL : &c->roster[ri];
       if (r && ch == 'h')
         r->is_halfop = adding;
       else if (r && ch == 'v')
@@ -446,9 +454,10 @@ static chan_t *numeric_chan(bot_state_t *state, char *params, char **rest) {
 
 void chanlive_numeric(bot_state_t *state, const char *command, char *params) {
   char buf[1024];
-  if (strlen(params) >= sizeof(buf))
+  size_t plen = strlen(params);
+  if (plen >= sizeof(buf))
     return; /* no real 324/329/367 is this long */
-  memcpy(buf, params, strlen(params) + 1);
+  memcpy(buf, params, plen + 1);
   if (strcmp(command, "324") == 0 || strcmp(command, "329") == 0 || strcmp(command, "367") == 0)
     irc_untrail(buf); /* "324 me #c :+nt" */
   char *rest = NULL;
@@ -481,6 +490,7 @@ void chanlive_numeric(bot_state_t *state, const char *command, char *params) {
   } else if (strcmp(command, "368") == 0) {
     chanlive_ban_list_end(c);
     c->enf_dirty = true;
+    c->enf_all = true; /* CE-7: a fresh list, one full ban sweep */
   } else if (strcmp(command, "332") == 0) {
     /* RPL_TOPIC "<me> <chan> :<topic>" */
     topic_copy(c->topic, sizeof(c->topic), rest[0] == ':' ? rest + 1 : rest);
@@ -549,14 +559,12 @@ bool chan_member_authorised(const bot_state_t *state, const chan_t *c,
                             const char *nick, bool *found) {
   if (found)
     *found = false;
-  for (int i = 0; i < c->roster_count; i++) {
-    if (irc_casecmp(c->roster[i].nick, nick) == 0) {
-      if (found)
-        *found = true;
-      return auth_is_authorised(state, c->roster[i].hostmask, c->name);
-    }
-  }
-  return false;
+  int i = chan_roster_index(c, nick);
+  if (i < 0)
+    return false;
+  if (found)
+    *found = true;
+  return auth_is_authorised(state, c->roster[i].hostmask, c->name);
 }
 
 /* --- election kind `mode`: move the live modes to the stored ones --------- */

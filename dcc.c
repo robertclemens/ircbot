@@ -9,7 +9,7 @@
  * (a client without passive DCC may instead make a plain offer, with no
  * token, while ours is open).  The bot then connects out to that address.
  *
- * The chat is only a transport: every line must be a sealed ~A2 frame from
+ * The chat is only a transport: every line must be a sealed ~A2S frame from
  * the admin who asked (commands_handle_dcc_line), so whoever holds the TCP
  * connection gains nothing without that admin's key.  Anything else closes
  * the chat.  Replies to a command that came down the chat go back down it
@@ -55,20 +55,26 @@ static void dcc_free(bot_state_t *state, dcc_session_t *s) {
 
 /* Send what is queued without blocking; false on a hard error. */
 static bool dcc_flush(dcc_session_t *s) {
-  while (s->outlen > 0) {
-    ssize_t n = send(s->fd, s->outbuf, s->outlen, MSG_NOSIGNAL);
+  size_t off = 0; /* sent so far; compact once on the way out (DC-2) */
+  bool ok = true;
+  while (s->outlen > off) {
+    ssize_t n = send(s->fd, s->outbuf + off, s->outlen - off, MSG_NOSIGNAL);
     if (n > 0) {
-      memmove(s->outbuf, s->outbuf + n, s->outlen - (size_t)n);
-      s->outlen -= (size_t)n;
+      off += (size_t)n;
     } else if (n < 0 && errno == EINTR) {
       continue;
     } else if (n < 0 && IO_WOULD_BLOCK(errno)) {
-      return true;
+      break;
     } else {
-      return false;
+      ok = false;
+      break;
     }
   }
-  return true;
+  if (off > 0) {
+    memmove(s->outbuf, s->outbuf + off, s->outlen - off);
+    s->outlen -= off;
+  }
+  return ok;
 }
 
 /* Queue one line (text + "\n") and try to send it.  A client that stops
@@ -123,12 +129,17 @@ static void dcc_close(bot_state_t *state, dcc_session_t *s,
   dcc_free(state, s);
 }
 
-/* The one reply channel a chat that never opened has: PRIVMSG on IRC. */
+/* The one reply channel a chat that never opened has: PRIVMSG on IRC, to
+ * the owner's current nick (CM-2) only.  When that is not known (changed to
+ * another user@host, or quit) the reason -- which can carry the owner's
+ * address -- is logged only, never sent to whoever holds the old nick
+ * (review 2026-12-17 RDC-1). */
 static void dcc_give_up(bot_state_t *state, dcc_session_t *s,
                         const char *why) {
   log_message(L_INFO, state, "[DCC] Chat for %s (%s) abandoned: %s\n", s->name,
               s->user_host, why);
-  irc_printf(state, "PRIVMSG %s :DCC chat not opened: %s\r\n", s->nick, why);
+  if (s->cur_known)
+    irc_printf(state, "PRIVMSG %s :DCC chat not opened: %s\r\n", s->cur_nick, why);
   dcc_free(state, s);
 }
 
@@ -139,6 +150,41 @@ void dcc_close_all(bot_state_t *state, const char *reason) {
       dcc_close(state, s, reason);
     else if (s->phase != DCC_FREE)
       dcc_free(state, s);
+  }
+}
+
+/* The part of a mask after "nick!" (the whole string when it has no '!'). */
+static const char *mask_userhost(const char *m) {
+  const char *bang = strchr(m, '!');
+  return bang ? bang + 1 : m;
+}
+
+/* CM-2: a NICK on IRC.  A chat owner's own change (same user@host) is
+ * followed; a NICK from the owner's nick with another user@host, or to a nick
+ * that does not fit, leaves the session's nick unknown. */
+void dcc_note_nick(bot_state_t *state, const char *old_nick, const char *new_nick,
+                   const char *user_host) {
+  if (!old_nick || !new_nick) return;
+  for (int i = 0; i < DCC_MAX_SESSIONS; i++) {
+    dcc_session_t *s = &state->dcc[i];
+    if (s->phase == DCC_FREE || !s->cur_known || irc_casecmp(s->cur_nick, old_nick) != 0)
+      continue;
+    if (user_host && user_host[0] &&
+        irc_casecmp(mask_userhost(s->user_host), mask_userhost(user_host)) == 0 &&
+        strlen(new_nick) < sizeof(s->cur_nick))
+      usnprintf(s->cur_nick, sizeof(s->cur_nick), "%s", new_nick);
+    else
+      s->cur_known = false;
+  }
+}
+
+/* CM-2: the owner's nick quit IRC; whoever takes it next is not the owner. */
+void dcc_note_quit(bot_state_t *state, const char *nick) {
+  if (!nick) return;
+  for (int i = 0; i < DCC_MAX_SESSIONS; i++) {
+    dcc_session_t *s = &state->dcc[i];
+    if (s->phase != DCC_FREE && s->cur_known && irc_casecmp(s->cur_nick, nick) == 0)
+      s->cur_known = false;
   }
 }
 
@@ -218,6 +264,8 @@ void dcc_offer(bot_state_t *state, const char *nick, const char *user_host,
   usnprintf(s->nick, sizeof(s->nick), "%s", nick);
   usnprintf(s->botnick, sizeof(s->botnick), "%s", state->current_nick);
   usnprintf(s->user_host, sizeof(s->user_host), "%s", user_host);
+  usnprintf(s->cur_nick, sizeof(s->cur_nick), "%s", nick);
+  s->cur_known = true;
   usnprintf(s->uuid, sizeof(s->uuid), "%s", who->uuid);
   usnprintf(s->name, sizeof(s->name), "%s", who->name);
 
@@ -257,8 +305,21 @@ static bool dcc_parse_addr(const char *a, unsigned port,
     struct in6_addr a6;
     if (inet_pton(AF_INET6, a, &a6) != 1)
       return false;
-    if (IN6_IS_ADDR_V4MAPPED(&a6)) {
-      memcpy(&v4->sin_addr.s_addr, a6.s6_addr + 12, 4);
+    /* Forms that carry an IPv4 address (mapped, NAT64 64:ff9b::/96, 6to4
+     * 2002::/16, IPv4-compatible ::/96 but not :: or ::1) become that IPv4,
+     * so the v4 deny rules cannot be bypassed through them (review DC-1). */
+    static const unsigned char nat64[12] = {0x00, 0x64, 0xff, 0x9b};
+    static const unsigned char zero12[12] = {0};
+    const unsigned char *emb = NULL;
+    if (IN6_IS_ADDR_V4MAPPED(&a6)) emb = a6.s6_addr + 12;
+    else if (memcmp(a6.s6_addr, nat64, 12) == 0) emb = a6.s6_addr + 12;
+    else if (a6.s6_addr[0] == 0x20 && a6.s6_addr[1] == 0x02) emb = a6.s6_addr + 2;
+    else if (memcmp(a6.s6_addr, zero12, 12) == 0 &&
+             !(a6.s6_addr[12] == 0 && a6.s6_addr[13] == 0 && a6.s6_addr[14] == 0 &&
+               a6.s6_addr[15] <= 1))
+      emb = a6.s6_addr + 12;
+    if (emb) {
+      memcpy(&v4->sin_addr.s_addr, emb, 4);
     } else {
       v6->sin6_family = AF_INET6;
       v6->sin6_port = htons((uint16_t)port);
@@ -293,7 +354,8 @@ static bool dcc_addr_allowed(const struct sockaddr_storage *ss) {
   if (ss->ss_family == AF_INET6) {
     const struct in6_addr *a = &((const struct sockaddr_in6 *)ss)->sin6_addr;
     return !(IN6_IS_ADDR_UNSPECIFIED(a) || IN6_IS_ADDR_LINKLOCAL(a) ||
-             IN6_IS_ADDR_MULTICAST(a) || IN6_IS_ADDR_V4MAPPED(a));
+             IN6_IS_ADDR_MULTICAST(a) || IN6_IS_ADDR_V4MAPPED(a) ||
+             IN6_IS_ADDR_SITELOCAL(a));
   }
   return false;
 }
@@ -325,15 +387,13 @@ static void dcc_bind_vhost(bot_state_t *state, int fd, int family) {
 /* Start a non-blocking connect; the fd, or -1 with *err set. */
 static int dcc_connect(bot_state_t *state, const struct sockaddr_storage *ss,
                        socklen_t len, int *err) {
-  int fd = socket(ss->ss_family, SOCK_STREAM, 0);
+  int fd = socket(ss->ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) {
     *err = errno;
     return -1;
   }
-  int fl = fcntl(fd, F_GETFL, 0);
-  if (fd >= FD_SETSIZE || fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 ||
-      fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
-    *err = (fd >= FD_SETSIZE) ? EMFILE : errno;
+  if (fd >= FD_SETSIZE) {
+    *err = EMFILE;
     close(fd);
     return -1;
   }
@@ -513,7 +573,9 @@ static void dcc_read(bot_state_t *state, dcc_session_t *s) {
                             "key; closing.");
         return;
       }
-      if (s->phase != DCC_OPEN)
+      /* closed, or failed (outbuf over its cap): no later line of this
+       * batch runs, the chat is closed by dcc_process (RDC-4) */
+      if (s->phase != DCC_OPEN || s->failed)
         return;
       continue;
     }

@@ -5,6 +5,7 @@
  * cached in the .cnf); its local s| lines are dormant.  A standalone bot dials
  * its local s| list.  Either way irc_connect works over server_list[], which
  * servers_rebuild() fills from the right source. */
+#include <errno.h>
 #include "bot.h"
 #include "utf8_cut.h"
 
@@ -37,9 +38,13 @@ static bool split_ts(const char *data, char *value, size_t cap, time_t *ts) {
   if (!bar) return false;
   size_t n = (size_t)(bar - data);
   if (n >= cap) return false;
+  /* digits only (no sign, no leading space) and no overflow (review
+   * 2026-12-13 PL-5) */
+  if (bar[1] < '0' || bar[1] > '9') return false;
   char *end = NULL;
+  errno = 0;
   long long v = strtoll(bar + 1, &end, 10);
-  if (!end || *end || end == bar + 1 || v < 0) return false;
+  if (!end || *end || errno == ERANGE || v < 0) return false;
   memcpy(value, data, n);
   value[n] = '\0';
   *ts = (time_t)v;
@@ -83,6 +88,53 @@ bool pool_ingest_line(bot_state_t *state, char tag, const char *data) {
   e->s = s;
   e->ts = ts;
   return true;
+}
+
+/* I| / U| (2.5.7 PL-2, HP-1): computed by this link's hub, kept in memory
+ * only (never in the .cnf: config_write has no line for them).  An I| that
+ * changes is logged; the proof (netproof_ok) reads it. */
+bool pool_ingest_volatile(bot_state_t *state, char tag, const char *data) {
+  static char value[POOL_I_LINE_MAX];
+  time_t ts;
+  if (!split_ts(data, value, sizeof(value), &ts)) return false;
+  if (tag == 'U') {
+    bool u = false;
+    if (!pool_unplaced_parse(value, &u)) return false;
+    state->pool_unplaced = u;
+    state->pool_unplaced_known = true;
+    return true;
+  }
+  if (tag != 'I') return false;
+  pool_addr_t a;
+  if (!pool_addr_parse(value, &a)) return false;
+  bool same = state->hub_addr_known && memcmp(&a, &state->hub_addr, sizeof(a)) == 0;
+  state->hub_addr = a;
+  state->hub_addr_known = true;
+  if (!same) {
+    char txt[POOL_I_LINE_MAX + 64];
+    pool_addr_text(&a, txt, sizeof(txt));
+    log_message(L_INFO, state, "[POOL] The hub knows me at %s: a network proof must see one of "
+                "these\n", txt);
+  }
+  return true;
+}
+
+void pool_addr_text(const pool_addr_t *a, char *out, size_t cap) {
+  int w = usnprintf(out, cap, "%s%s%s%s, IRC source %s%s%s%s", a->ip, a->ip_name[0] ? " (" : "",
+                    a->ip_name, a->ip_name[0] ? ")" : "", a->src[0] ? a->src : "none",
+                    a->src_name[0] ? " (" : "", a->src_name, a->src_name[0] ? ")" : "");
+  /* PL-2: a private hub link also offers the hub's public ip */
+  if (a->pub[0] && w > 0 && (size_t)w < cap)
+    usnprintf(out + w, cap - (size_t)w, ", hub public ip %s%s%s%s", a->pub,
+              a->pub_name[0] ? " (" : "", a->pub_name, a->pub_name[0] ? ")" : "");
+}
+
+/* Why an empty order is empty, for the log (2.5.7 HP-1). */
+const char *pool_order_empty_why(const bot_state_t *state) {
+  if (!state->pool_unplaced_known) return "unplaced, no server has room under maxperhost";
+  return state->pool_unplaced ? "unplaced (no server under maxperhost)"
+                              : "waiting for a seat (every server of my order is at "
+                                "maxperhost for this host for now)";
 }
 
 int pool_format_lines(const bot_state_t *state, char *buf, size_t cap) {
@@ -329,9 +381,8 @@ void servers_rebuild(bot_state_t *state) {
     if (!(state->status & S_CONNECTED)) {
       if (state->pool_known && state->pool_order_known && state->pool_order.n == 0)
         log_message(L_INFO, state,
-                    "[POOL] Network %s: unplaced -- every server has maxperhost bots from this "
-                    "host; off IRC until the hubs give an order\n",
-                    POOL_DEFAULT_NET);
+                    "[POOL] Network %s: %s; off IRC until the hubs give an order\n",
+                    POOL_DEFAULT_NET, pool_order_empty_why(state));
       else
         log_message(L_INFO, state,
                     state->pool_known
@@ -476,7 +527,6 @@ void pool_after_hub_config(bot_state_t *state) {
 
 void pool_go_hubless(bot_state_t *state) {
   static ranked_t r[MAX_POOL_SERVERS + MAX_POOL_TOMBS];
-  int rn = pool_ranked(state, r, MAX_POOL_SERVERS + MAX_POOL_TOMBS);
   if (state->pool_count == 0) {
     /* Never got a pool (an emptied one keeps its tombstones): the local list
      * is all it has. */
@@ -484,6 +534,12 @@ void pool_go_hubless(bot_state_t *state) {
     servers_rebuild(state);
     return;
   }
+  /* PL-1: hubless, the hubs' R| order is void (an unplaced bot's is empty, a
+   * placed one's leaves out servers it may use): drop it, so every eligible
+   * entry is ranked by HRW, and none is persisted to the .cnf. */
+  state->pool_order_known = false;
+  memset(&state->pool_order, 0, sizeof(state->pool_order));
+  int rn = pool_ranked(state, r, MAX_POOL_SERVERS + MAX_POOL_TOMBS);
   for (int i = 0; i < state->local_server_count; i++) free(state->local_servers[i]);
   state->local_server_count = 0;
   /* The server it is on first, then this bot's HRW order. */
@@ -513,9 +569,25 @@ void pool_go_hubless(bot_state_t *state) {
 
 /* ---- +server / -server ------------------------------------------------ */
 
+/* Two typed servers are one when host (case, one trailing dot) and port agree:
+ * host, host:6667 and HOST.:6667 are the same entry (review PL-3).  Anything
+ * that does not parse falls back to a plain case-insensitive compare. */
+bool pool_local_same(const char *a, const char *b) {
+  pool_srv_t x, y;
+  memset(&x, 0, sizeof(x));
+  memset(&y, 0, sizeof(y));
+  if (!pool_hostport_parse(a, x.host, sizeof(x.host), &x.port) ||
+      !pool_hostport_parse(b, y.host, sizeof(y.host), &y.port))
+    return strcasecmp(a, b) == 0;
+  size_t xl = strlen(x.host), yl = strlen(y.host);
+  if (xl > 1 && x.host[xl - 1] == '.') x.host[--xl] = '\0';
+  if (yl > 1 && y.host[yl - 1] == '.') y.host[--yl] = '\0';
+  return x.port == y.port && strcasecmp(x.host, y.host) == 0;
+}
+
 static bool local_find(const bot_state_t *state, const char *hostport) {
   for (int i = 0; i < state->local_server_count; i++)
-    if (strcasecmp(state->local_servers[i], hostport) == 0) return true;
+    if (pool_local_same(state->local_servers[i], hostport)) return true;
   return false;
 }
 
@@ -601,7 +673,7 @@ bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t err
 bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap) {
   if (state->hub_count == 0) {
     for (int i = 0; i < state->local_server_count; i++) {
-      if (strcasecmp(state->local_servers[i], what) != 0) continue;
+      if (!pool_local_same(state->local_servers[i], what)) continue;
       free(state->local_servers[i]);
       for (int j = i; j < state->local_server_count - 1; j++)
         state->local_servers[j] = state->local_servers[j + 1];
@@ -695,12 +767,14 @@ static void netcheck_hold(bot_state_t *state);
 /* ---- the link proof ------------------------------------------------------
  * The server says another NETWORK=, but it may be ours misconfigured.  Ask
  * the server which trusted bots it can see (ISON); up to NETPROOF_PEERS of
- * them get a sealed ~B2 NETPROBE <nonce> over IRC.  A peer on a verified
+ * them get a sealed ~B2 NETPROBE <nonce> <our nick> (over the hub relay, else
+ * IRC; 2.5.6 peers take it over IRC only).  A peer on a verified
  * server WHOISes us and answers NETPROBE-OK <nonce> <server it sees us on>:
  * our own server name there proves the two servers are one network (a relay
  * bridge can forward messages, but our client is in no WHOIS on a network it
  * is not on).  Proven: used for this connection, reported "linked"; never
  * persisted.  Not within NETPROOF_WAIT: the hold, as before. */
+
 static bool netproof_start(bot_state_t *state) {
   if (state->hub_count == 0 || state->trusted_bot_count == 0) return false;
   unsigned char rnd[NETPROOF_NONCE_HEX / 2];
@@ -719,6 +793,7 @@ static bool netproof_start(bot_state_t *state) {
     len += nl;
   }
   if (len == 4) return false;
+  state->netproof_ison_done = false;
   state->net_check = 3;
   state->netproof_deadline = time(NULL) + NETPROOF_WAIT;
   log_message(L_INFO, state, "[POOL] %s says NETWORK=%s, expected %s: proving the link "
@@ -730,13 +805,27 @@ static bool netproof_start(bot_state_t *state) {
 
 /* 303 RPL_ISON while proving: the trusted bots this server sees. */
 void netproof_ison(bot_state_t *state, char *nicks) {
-  if (state->net_check != 3 || !nicks) return;
+  if (state->net_check != 3 || !nicks || state->netproof_ison_done) return;
+  /* first 303 of this proof only: a server repeating 303 cannot make our
+   * peers flood WHOIS and NETPROBE-OK (review 2026-12-17 RPL-1) */
+  state->netproof_ison_done = true;
   char *sp = NULL;
   int sent = 0;
   for (char *n = strtok_r(nicks, " :", &sp); n && sent < NETPROOF_PEERS;
        n = strtok_r(NULL, " :", &sp)) {
     if (irc_casecmp(n, state->current_nick) == 0) continue;
-    bot_comms_send_command_irc(state, n, "NETPROBE %s", state->netproof_nonce);
+    /* only a bot with a key is sent to (b2_vsend drops the rest silently):
+     * count a probe only when one goes out (review 2026-12-13 PL-4) */
+    const trusted_bot_t *tb = auth_trusted_bot_by_nick(state, n);
+    if (!tb || !tb->has_pub || !tb->uuid[0]) continue;
+    /* 2.5.7: over the hub relay when the peer is on a hub (else PRIVMSG).
+     * Our mask here is not on the mesh yet -- held until this server passes
+     * (2.5.5 F1) -- so a PRIVMSG from it is dropped as from a stranger after
+     * any mask change.  The relay names us by uuid; our nick goes along for
+     * the WHOIS, which is the proof (its server and, PL-2, the host the
+     * hub knows for us). */
+    bot_comms_send_command(state, n, "NETPROBE %s %s", state->netproof_nonce,
+                           state->current_nick);
     sent++;
   }
   if (!sent)
@@ -762,12 +851,23 @@ static bool nonce_ok(const char *s) {
 void netproof_probe(bot_state_t *state, const char *from_nick, const char *nonce) {
   if (!from_nick || !nonce_ok(nonce) || state->net_check != 2 || !netcheck_ok_here(state))
     return;
+  /* an overlong nick is refused, not cut: the WHOIS goes to the full nick
+   * and a cut one would never match its 311/312 (RPL-8) */
+  if (strlen(from_nick) >= sizeof(state->netprobe_pend[0].prober)) return;
   time_t now = time(NULL);
   int slot = -1;
   for (int i = 0; i < NETPROOF_PEND; i++) {
     if (state->netprobe_pend[i].until && now > state->netprobe_pend[i].until)
       memset(&state->netprobe_pend[i], 0, sizeof(state->netprobe_pend[i]));
-    if (!state->netprobe_pend[i].until && slot < 0) slot = i;
+    if (!state->netprobe_pend[i].until) {
+      if (slot < 0) slot = i;
+      continue;
+    }
+    /* one pending probe per prober and per nonce: a repeat is not
+     * answered again (RPL-1) */
+    if (irc_casecmp(state->netprobe_pend[i].prober, from_nick) == 0 ||
+        strcmp(state->netprobe_pend[i].nonce, nonce) == 0)
+      return;
   }
   if (slot < 0) return; /* busy: the prober asks others too */
   usnprintf(state->netprobe_pend[slot].nonce, sizeof(state->netprobe_pend[slot].nonce), "%s",
@@ -786,8 +886,8 @@ void netproof_whois_user(bot_state_t *state, const char *nick, const char *user,
         irc_casecmp(state->netprobe_pend[i].prober, nick) != 0)
       continue;
     char seen[MAX_MASK_LEN];
-    usnprintf(seen, sizeof(seen), "%s@%s", user, host);
     if (strlen(user) + strlen(host) + 1 >= sizeof(seen)) continue;
+    usnprintf(seen, sizeof(seen), "%s@%s", user, host);
     bool ok = true; /* one token, no control bytes: it goes into a ~B2 line */
     for (const char *p = seen; *p && ok; p++) ok = (unsigned char)*p > 0x20 && *p != 0x7f;
     if (ok) usnprintf(state->netprobe_pend[i].seen, sizeof(state->netprobe_pend[i].seen), "%s", seen);
@@ -813,6 +913,39 @@ void netproof_whois_server(bot_state_t *state, const char *nick, const char *ser
   }
 }
 
+/* The host part of a NETPROBE-OK "seen" (after its last '@'), or NULL. */
+static const char *seen_host_part(const char *seen) {
+  if (!seen) return NULL;
+  const char *at = strrchr(seen, '@');
+  return at ? at + 1 : NULL;
+}
+
+/* That host, bounded, into out: false when there is none, it is too long,
+ * or it is '?' (the peer saw no 311).  Its shape is pool_addr_host_matches'
+ * to judge (an IP literal or a DNS name, anything else never matches). */
+static bool seen_host(const char *seen, char *out, size_t cap) {
+  const char *h = seen_host_part(seen);
+  if (!h) return false;
+  size_t n = strnlen(h, cap);
+  if (n == 0 || n >= cap || strcmp(h, "?") == 0) return false;
+  memcpy(out, h, n + 1);
+  return true;
+}
+
+/* An IRC-supplied text for the log: printable ASCII only, cut to cap. */
+static void log_safe(const char *in, char *out, size_t cap) {
+  size_t o = 0;
+  for (const char *p = in ? in : "?"; *p && o + 1 < cap; p++)
+    out[o++] = (*p > 0x20 && *p < 0x7f) ? *p : '?';
+  out[o] = '\0';
+  if (!o && cap > 1) usnprintf(out, cap, "?");
+}
+
+/* The vhost when it is an IP literal ("" otherwise). */
+static const char *vhost_ip(const bot_state_t *state) {
+  return pool_ip_ok(state->vhost) ? state->vhost : "";
+}
+
 /* A peer's answer: our own server, seen from a verified one, is the proof. */
 void netproof_ok(bot_state_t *state, const char *nonce, const char *server, const char *by,
                  const char *by_server, const char *seen) {
@@ -825,6 +958,26 @@ void netproof_ok(bot_state_t *state, const char *nonce, const char *server, cons
     log_message(L_INFO, state, "[POOL] %s sees me on %s, not %s: no proof\n", by,
                 server ? server : "?", state->actual_server_name);
     return;
+  }
+  /* 2.5.7 PL-2: a rogue server can take our server's name (004), so the
+   * peer must also see us at an address our hub learned outside IRC.  A
+   * mismatch, a '?' or a cloak is no proof: the deadline holds us off. */
+  if (state->hub_addr_known) {
+    char host[POOL_DNS_NAME_MAX + 1];
+    if (!seen_host(seen, host, sizeof(host)) ||
+        !pool_addr_host_matches(&state->hub_addr, vhost_ip(state), host)) {
+      char shown[64], txt[POOL_I_LINE_MAX + 64];
+      log_safe(seen_host_part(seen), shown, sizeof(shown));
+      pool_addr_text(&state->hub_addr, txt, sizeof(txt));
+      log_message(L_INFO, state, "[POOL] WARNING: %s sees me as host %s, which matches none of "
+                  "the addresses my hub knows for me (%s%s%s): no proof\n", by, shown, txt,
+                  vhost_ip(state)[0] ? ", vhost " : "", vhost_ip(state));
+      return;
+    }
+  } else if (!state->hub_addr_legacy_noted) {
+    state->hub_addr_legacy_noted = true;
+    log_message(L_INFO, state, "[POOL] No hub address yet: network proof uses the server name "
+                "only\n");
   }
   state->net_check = 2;
   state->netproof_nonce[0] = '\0';
@@ -1021,9 +1174,8 @@ bool pool_move_to_first(bot_state_t *state) {
   /* unplaced (2.5.5, an empty order): no server has room for this host under
    * maxperhost; a forced rebalance takes the bot off IRC until a new order */
   if (state->pool_order.n == 0) {
-    log_message(L_INFO, state,
-                "[POOL] Rebalance: unplaced under maxperhost, leaving IRC until a server has "
-                "room\n");
+    log_message(L_INFO, state, "[POOL] Rebalance: %s, leaving IRC until a server has room\n",
+                pool_order_empty_why(state));
     irc_printf(state, "QUIT :Leaving: server cap for this host\r\n");
     irc_disconnect(state);
     return true;

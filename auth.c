@@ -233,6 +233,7 @@ trusted_bot_t *auth_trusted_bot_by_nick(bot_state_t *state, const char *nick) {
   for (int i = 0; i < state->trusted_bot_count; i++) {
     char bnick[MAX_NICK];
     auth_trusted_bot_nick(&state->trusted_bots[i], bnick);
+    if (strpbrk(bnick, "*?")) continue; /* a mask pattern, not a nick (AU-1) */
     if (irc_casecmp(bnick, nick) == 0) return &state->trusted_bots[i];
   }
   return NULL;

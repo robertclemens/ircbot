@@ -38,13 +38,6 @@
 #define RECENT_BAN_MS  30000
 #define RECENT_MODE_MS 10000   /* mode revert / limit change */
 
-static long long now_ms(void) {
-  struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-    return (long long)time(NULL) * 1000;
-  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /* --- small helpers -------------------------------------------------------- */
 
 static bool valid_nick(const bot_state_t *state, const char *n) {
@@ -68,6 +61,12 @@ static bool safe_token(const char *s, size_t max) {
     if ((unsigned char)s[i] <= 0x20 || s[i] == 0x7f)
       return false;
   return true;
+}
+
+/* A ban mask: a token that does not start with ':' (the server would take it
+ * as the trailing parameter and set a different mask; review CE-4). */
+static bool safe_mask(const char *s, size_t max) {
+  return safe_token(s, max) && s[0] != ':';
 }
 
 static void lower_copy(char *dst, size_t dsz, const char *src) {
@@ -94,15 +93,8 @@ static bool is_me(const bot_state_t *state, const char *nick) {
   return nick && irc_casecmp(nick, state->current_nick) == 0;
 }
 
-static int rindex_of(const chan_t *c, const char *nick) {
-  for (int i = 0; i < c->roster_count; i++)
-    if (irc_casecmp(c->roster[i].nick, nick) == 0)
-      return i;
-  return -1;
-}
-
 static roster_entry_t *rfind(chan_t *c, const char *nick) {
-  int i = rindex_of(c, nick);
+  int i = chan_roster_index(c, nick);
   return i < 0 ? NULL : &c->roster[i];
 }
 
@@ -118,7 +110,8 @@ static void rremove(chan_t *c, const char *nick) {
 }
 
 /* What "authorised" depends on: the trusted bots, the user, mask and oper
- * binding records (none of which has one change hook) and cfg_gen.  The records are hashed
+ * binding records (none of which has one change hook).  cfg_gen is not an
+ * input: is_authorised reads no chancfg data.  The records are hashed
  * at most every 200 ms; a change bumps state->auth_gen, which retires every
  * roster entry's cached verdict at once. */
 static uint64_t fp_str(uint64_t h, const char *s) {
@@ -128,9 +121,8 @@ static uint64_t fp_str(uint64_t h, const char *s) {
 }
 
 static unsigned auth_epoch(bot_state_t *state) {
-  long long ms = now_ms();
-  if (state->auth_gen && state->auth_seen_cfg_gen == state->cfg_gen &&
-      ms - state->auth_fp_ms < 200)
+  long long ms = flood_now_ms();
+  if (state->auth_gen && ms - state->auth_fp_ms < 200)
     return state->auth_gen;
   uint64_t h = 14695981039346656037ULL;
   for (int i = 0; i < state->trusted_bot_count; i++) {
@@ -143,7 +135,8 @@ static unsigned auth_epoch(bot_state_t *state) {
   }
   for (int i = 0; i < state->user_record_count; i++) {
     const user_record_t *u = &state->user_records[i];
-    h = fp_str(h, u->uuid) + (uint64_t)u->is_active;
+    h = fp_str(h, u->uuid) + (uint64_t)u->is_active +
+        ((uint64_t)(unsigned char)u->type << 8); /* a<->o changes standing (CE-3) */
   }
   /* an oper's standing is per channel (user_flags plan §6) */
   for (int i = 0; i < state->uchan_record_count; i++) {
@@ -153,10 +146,8 @@ static unsigned auth_epoch(bot_state_t *state) {
   h = h * UINT64_C(1099511628211) + (uint64_t)state->trusted_bot_count * 3 +
       (uint64_t)state->mask_record_count * 5 + (uint64_t)state->user_record_count +
       (uint64_t)state->uchan_record_count * 7;
-  if (!state->auth_gen || h != state->auth_fp ||
-      state->auth_seen_cfg_gen != state->cfg_gen) {
+  if (!state->auth_gen || h != state->auth_fp) {
     state->auth_fp = h;
-    state->auth_seen_cfg_gen = state->cfg_gen;
     if (++state->auth_gen == 0)
       state->auth_gen = 1;
   }
@@ -194,7 +185,7 @@ bool chanenf_chan_nuh_authorised(bot_state_t *state, const chan_t *c,
     return false;
   if (is_me(state, nick))
     return true;
-  int ri = c ? rindex_of(c, nick) : -1;
+  int ri = c ? chan_roster_index(c, nick) : -1;
   const roster_entry_t *e = ri < 0 ? NULL : &c->roster[ri];
   if (e && irc_casecmp(e->hostmask, nuh) == 0)
     return entry_authorised(state, c->name, e);
@@ -211,7 +202,11 @@ bool chanenf_roster_set(chan_t *c, const char *nick, const char *hostmask,
     if (c->roster_count >= MAX_ROSTER_SIZE)
       return false;
     e = &c->roster[c->roster_count++];
+    e->hostmask[0] = '\0';
+    e->enf_retry = false;
   }
+  if (strcmp(e->hostmask, hostmask) != 0)
+    e->enf_check = true; /* CE-7: new member or new hostmask */
   usnprintf(e->nick, sizeof(e->nick), "%s", nick);
   usnprintf(e->hostmask, sizeof(e->hostmask), "%s", hostmask);
   e->auth_gen = 0; /* the cached verdict was for the old hostmask */
@@ -273,9 +268,34 @@ static int elig_cmp(const elig_t *a, const elig_t *b) {
   return strcmp(a->id, b->id);
 }
 
-int chanenf_deal_rank(bot_state_t *state, const chan_t *c, int job) {
-  if (!c || !c->i_am_opped || job < 0 || job >= JOB_COUNT)
-    return -1;
+/* This bot's place in a channel's deal: pos of n eligible bots.  The rank
+ * of any job follows from it (chanenf_deal_rank). */
+typedef struct {
+  int pos, n;
+} deal_t;
+
+/* CE-6 (review 2026-12-13): inside a batch (the +bitch sweep, one jobs
+ * tick) nothing edits a roster -- only IRC input does -- so each channel's
+ * deal is worked out once and kept until the batch ends, instead of one
+ * trusted-bot glob per op member and one SHA-256 per eligible bot for every
+ * job.  Outside a batch every call deals afresh, as before. */
+#define DEAL_MEMO_MAX 16
+static struct {
+  bool on;
+  int n;
+  struct {
+    const chan_t *c;
+    bool ok;
+    deal_t d;
+  } m[DEAL_MEMO_MAX];
+} g_deal;
+
+static void deal_batch(bool on) {
+  g_deal.on = on;
+  g_deal.n = 0;
+}
+
+static bool deal_compute(bot_state_t *state, const chan_t *c, deal_t *out) {
   elig_t el[MAX_ROSTER_SIZE + 1];
   int n = 0;
   char lc[MAX_CHAN], me[64];
@@ -283,7 +303,7 @@ int chanenf_deal_rank(bot_state_t *state, const chan_t *c, int job) {
   usnprintf(me, sizeof(me), "%s",
            state->bot_uuid[0] ? state->bot_uuid : state->current_nick);
   if (!elig_add(el, &n, lc, me))
-    return -1;
+    return false;
   for (int i = 0; i < c->roster_count && n < MAX_ROSTER_SIZE + 1; i++) {
     const roster_entry_t *e = &c->roster[i];
     if (!e->is_op || is_me(state, e->nick))
@@ -309,9 +329,36 @@ int chanenf_deal_rank(bot_state_t *state, const chan_t *c, int job) {
     if (strcmp(el[i].id, me) == 0)
       pos = i;
   if (pos < 0)
+    return false;
+  out->pos = pos;
+  out->n = n;
+  return true;
+}
+
+int chanenf_deal_rank(bot_state_t *state, const chan_t *c, int job) {
+  if (!c || !c->i_am_opped || job < 0 || job >= JOB_COUNT)
     return -1;
-  int primary = job % n;
-  return (pos - primary + n) % n;
+  deal_t d;
+  bool ok = false, memo = false;
+  for (int i = 0; g_deal.on && i < g_deal.n && !memo; i++)
+    if (g_deal.m[i].c == c) {
+      memo = true;
+      ok = g_deal.m[i].ok;
+      d = g_deal.m[i].d;
+    }
+  if (!memo) {
+    ok = deal_compute(state, c, &d);
+    if (g_deal.on && g_deal.n < DEAL_MEMO_MAX) {
+      g_deal.m[g_deal.n].c = c;
+      g_deal.m[g_deal.n].ok = ok;
+      g_deal.m[g_deal.n].d = d;
+      g_deal.n++;
+    }
+  }
+  if (!ok)
+    return -1;
+  int primary = job % d.n;
+  return (d.pos - primary + d.n) % d.n;
 }
 
 /* --- ban masks (§6.1) ----------------------------------------------------- */
@@ -464,7 +511,7 @@ static bool allowed_members(bot_state_t *state, const chan_t *c,
 
 bool chanenf_ban_allowed(bot_state_t *state, const chan_t *c, const char *mask,
                          char *who, size_t who_size) {
-  if (!mask || !safe_token(mask, BAN_MASK_MAX)) {
+  if (!mask || !safe_mask(mask, BAN_MASK_MAX)) {
     if (who && who_size)
       usnprintf(who, who_size, "bad mask");
     return false;
@@ -474,7 +521,7 @@ bool chanenf_ban_allowed(bot_state_t *state, const chan_t *c, const char *mask,
   return !auth_mask_overlaps_authorised(state, mask, c ? c->name : NULL, who, who_size);
 }
 
-bool chanenf_auto_ban_mask(bot_state_t *state, const chan_t *c, const char *nuh,
+static bool chanenf_auto_ban_mask(bot_state_t *state, const chan_t *c, const char *nuh,
                            char *out, size_t out_size) {
   int first = (int)chancfg_get(state, c, CS_BANTYPE);
   /* the configured type, then the narrowing retry 2 -> 0 -> 7 -> 5 */
@@ -582,23 +629,28 @@ unsigned chanenf_offence(bot_state_t *state, const char *chan, const char *nuh) 
 
 /* --- action primitives ---------------------------------------------------- */
 
+static void recent_key_of(char *key, size_t size, const chan_t *c,
+                          const char *act, const char *target) {
+  usnprintf(key, size, "%s|%s|%s", c->name, act, target);
+  for (char *p = key; *p; p++)
+    *p = (char)irc_tolower((unsigned char)*p);
+}
+
 /* Same key again inside window_ms: skip (an echo has not arrived yet).
  * record false only looks. */
 static bool recent_check(bot_state_t *state, const char *key,
                          long long window_ms, bool record) {
-  long long t = now_ms();
-  char lk[sizeof(state->enf_recent[0].key)];
-  lower_copy(lk, sizeof(lk), key);
+  long long t = flood_now_ms();
   for (int i = 0; i < ENF_RECENT; i++) {
     enf_recent_t *r = &state->enf_recent[i];
-    if (r->when_ms && strcmp(r->key, lk) == 0 && t - r->when_ms < window_ms)
+    if (r->when_ms && strcmp(r->key, key) == 0 && t - r->when_ms < window_ms)
       return true;
   }
   if (!record)
     return false;
   enf_recent_t *r = &state->enf_recent[state->enf_recent_idx];
   state->enf_recent_idx = (state->enf_recent_idx + 1) % ENF_RECENT;
-  usnprintf(r->key, sizeof(r->key), "%s", lk);
+  usnprintf(r->key, sizeof(r->key), "%s", key);
   r->when_ms = t;
   return false;
 }
@@ -606,25 +658,24 @@ static bool recent_check(bot_state_t *state, const char *key,
 static bool recent_key(bot_state_t *state, const chan_t *c, const char *act,
                        const char *target, long long window_ms) {
   char key[sizeof(state->enf_recent[0].key)];
-  usnprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
+  recent_key_of(key, sizeof(key), c, act, target);
   return recent_check(state, key, window_ms, true);
 }
 
 static bool recent_peek(bot_state_t *state, const chan_t *c, const char *act,
                         const char *target, long long window_ms) {
   char key[sizeof(state->enf_recent[0].key)];
-  usnprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
+  recent_key_of(key, sizeof(key), c, act, target);
   return recent_check(state, key, window_ms, false);
 }
 
 /* The echo of an act (our KICK / MODE coming back) ends its pending window. */
 static void recent_ack(bot_state_t *state, const chan_t *c, const char *act,
                        const char *target) {
-  char key[sizeof(state->enf_recent[0].key)], lk[sizeof(key)];
-  usnprintf(key, sizeof(key), "%s|%s|%s", c->name, act, target);
-  lower_copy(lk, sizeof(lk), key);
+  char key[sizeof(state->enf_recent[0].key)];
+  recent_key_of(key, sizeof(key), c, act, target);
   for (int i = 0; i < ENF_RECENT; i++)
-    if (state->enf_recent[i].when_ms && strcmp(state->enf_recent[i].key, lk) == 0)
+    if (state->enf_recent[i].when_ms && strcmp(state->enf_recent[i].key, key) == 0)
       state->enf_recent[i].when_ms = 0;
 }
 
@@ -689,7 +740,7 @@ typedef enum { BS_SENT, BS_LIVE, BS_NOOP, BS_FULL, BS_RECENT, BS_HITS, BS_OVERLA
 /* who: the member or record a refused mask would hit (BS_HITS/BS_OVERLAP). */
 static ban_set_t ban_set(bot_state_t *state, chan_t *c, const char *mask_in,
                          const char *why, char *who, size_t who_size) {
-  if (!c->i_am_opped || !safe_token(mask_in, BAN_MASK_MAX))
+  if (!c->i_am_opped || !safe_mask(mask_in, BAN_MASK_MAX))
     return BS_NOOP;
   /* mask_in may point into c->bans or the job table: own copy, as the link
    * (and with it the ban list) can go away inside irc_printf */
@@ -732,7 +783,7 @@ static void act_ban(bot_state_t *state, chan_t *c, const char *mask_in,
 
 static void act_unban(bot_state_t *state, chan_t *c, const char *mask_in,
                       const char *why) {
-  if (!c->i_am_opped || !safe_token(mask_in, BAN_MASK_MAX))
+  if (!c->i_am_opped || !safe_mask(mask_in, BAN_MASK_MAX))
     return;
   char mask[BAN_MASK_MAX + 1]; /* see act_ban */
   usnprintf(mask, sizeof(mask), "%s", mask_in);
@@ -772,7 +823,7 @@ static void auto_ban_note(bot_state_t *state, const chan_t *c, const char *nuh,
   usnprintf(slot->chan, sizeof(slot->chan), "%s", c->name);
   usnprintf(slot->nuh, sizeof(slot->nuh), "%s", nuh);
   usnprintf(slot->mask, sizeof(slot->mask), "%s", mask);
-  slot->set_ms = now_ms();
+  slot->set_ms = flood_now_ms();
   long bt = chancfg_get(state, c, CS_BANTIME);
   slot->expires = bt > 0 ? time(NULL) + (time_t)bt * 60 : 0;
 }
@@ -833,7 +884,7 @@ static void reban_narrowed(bot_state_t *state, chan_t *c, const char *lifted, bo
 void chanenf_trusted_lift(bot_state_t *state, const char *mask) {
   if (!mask || !mask[0])
     return;
-  long long t = now_ms();
+  long long t = flood_now_ms();
   for (int i = 0; i < AUTO_BAN_TRACK; i++) {
     auto_ban_t *a = &state->auto_bans[i];
     if (!a->chan[0])
@@ -990,7 +1041,7 @@ static bool job_submit_held(bot_state_t *state, chan_t *c, job_act_t act,
   usnprintf(slot->chan, sizeof(slot->chan), "%s", c->name);
   usnprintf(slot->target, sizeof(slot->target), "%s", target);
   usnprintf(slot->reason, sizeof(slot->reason), "%s", reason ? reason : "");
-  slot->created_ms = now_ms();
+  slot->created_ms = flood_now_ms();
   slot->hold_ms = hold_ms > 0 ? hold_ms : 0;
   return true;
 }
@@ -1010,7 +1061,8 @@ static void jobs_drop(bot_state_t *state, const chan_t *c, job_act_t act) {
 }
 
 static void jobs_tick(bot_state_t *state) {
-  long long t = now_ms();
+  long long t = flood_now_ms();
+  deal_batch(true);
   for (int i = 0; i < MAX_PENDING_JOBS; i++) {
     pending_job_t *j = &state->jobs[i];
     if (!j->used)
@@ -1041,6 +1093,7 @@ static void jobs_tick(bot_state_t *state) {
       continue;
     job_exec(state, c, (job_act_t)copy.act, copy.target, copy.reason);
   }
+  deal_batch(false);
 }
 
 /* --- hooks for the flood lane --------------------------------------------- */
@@ -1077,7 +1130,10 @@ bool chanenf_request_ban(bot_state_t *state, const char *chan, const char *nuh,
 /* --- the hub's channel kick / ban election (CMD_CHAN_DO) ------------------ */
 
 static int unauth_match(bot_state_t *state, const chan_t *c, const char *mask,
-                        const roster_entry_t **hits, int max, bool *auth_hit);
+                        const roster_entry_t **hits, int max, bool *auth_hit,
+                        bool all);
+static bool ban_hits_authorised(bot_state_t *state, const chan_t *c,
+                                const char *mask, bool all);
 
 bool chanenf_admin_kick(bot_state_t *state, const char *chan, const char *nick,
                         const char *reason, char *detail, size_t detail_size) {
@@ -1127,7 +1183,7 @@ bool chanenf_admin_ban(bot_state_t *state, const char *chan, const char *mask,
    * unauthorised member it matches is there (ban_sweep (b)); "dynamic" is
    * about the ban, not this bot, so the hub tries no other */
   if (!sticky && chancfg_get(state, c, CS_DYNAMICBANS) && !live_has_ban(c, mask) &&
-      unauth_match(state, c, mask, NULL, 0, NULL) == 0) {
+      unauth_match(state, c, mask, NULL, 0, NULL, true) == 0) {
     usnprintf(detail, detail_size, "dynamic");
     return false;
   }
@@ -1166,13 +1222,27 @@ static void revenge(bot_state_t *state, chan_t *c, const char *prefix) {
 
 /* --- roster events --------------------------------------------------------- */
 
+/* CE-7: an authorised member is about to leave (or take a new hostmask).  A
+ * ban skipped because it also hit them may now kick, so the next ban sweep
+ * is a full one.  An authorised member arriving needs none: it can only stop
+ * kicks, and every ban that is looked at checks all authorised members. */
+static void leaving(bot_state_t *state, chan_t *c, const char *nick) {
+  const roster_entry_t *e = rfind(c, nick);
+  if (e && entry_authorised(state, c->name, e))
+    c->enf_all = true;
+}
+
 void chanenf_on_join(bot_state_t *state, const char *chan, const char *nuh) {
   chan_t *c = chan ? channel_find(state, chan) : NULL;
   char nick[MAX_MEMBER_NICK];
   if (!c || c->status != C_IN || !nuh_nick(nuh, nick, sizeof(nick)) ||
       !strchr(nuh, '@') || is_me(state, nick))
     return;
-  chanenf_roster_set(c, nick, nuh, false, false, false);
+  if (chanenf_roster_set(c, nick, nuh, false, false, false)) {
+    roster_entry_t *e = rfind(c, nick);
+    if (e)
+      e->enf_check = true; /* CE-7: a JOIN always marks the member */
+  }
   c->enf_dirty = true;
   chanflood_event(state, c->name, nuh, FL_JOIN, false);
 }
@@ -1181,6 +1251,7 @@ void chanenf_on_part(bot_state_t *state, const char *chan, const char *nick) {
   chan_t *c = chan ? channel_find(state, chan) : NULL;
   if (!c || !nick || is_me(state, nick))
     return;
+  leaving(state, c, nick);
   rremove(c, nick);
   c->enf_dirty = true;
 }
@@ -1190,6 +1261,7 @@ void chanenf_on_quit(bot_state_t *state, const char *nick) {
     return;
   for (chan_t *c = state->chanlist; c; c = c->next) {
     if (c->status == C_IN && rfind(c, nick)) {
+      leaving(state, c, nick);
       rremove(c, nick);
       c->enf_dirty = true;
     }
@@ -1203,6 +1275,8 @@ void chanenf_on_kick(bot_state_t *state, const char *chan, const char *prefix,
     return;
   roster_entry_t *e = rfind(c, victim);
   bool victim_auth = e && entry_authorised(state, chan, e);
+  if (victim_auth)
+    c->enf_all = true; /* CE-7: see leaving() */
   recent_ack(state, c, "kick", victim);
   rremove(c, victim);
   c->enf_dirty = true;
@@ -1225,6 +1299,7 @@ void chanenf_on_nick(bot_state_t *state, const char *old_nick,
     if (!new_ok) {
       /* a nick we cannot track: forget the member rather than keep the old
        * name, which no longer exists */
+      leaving(state, c, old_nick);
       rremove(c, old_nick);
       c->enf_dirty = true;
       continue;
@@ -1239,12 +1314,26 @@ void chanenf_on_nick(bot_state_t *state, const char *old_nick,
         rremove(c, new_nick);
       e = rfind(c, old_nick);
       if (e) {
+        leaving(state, c, old_nick); /* its old hostmask leaves */
         usnprintf(e->nick, sizeof(e->nick), "%s", new_nick);
         usnprintf(e->hostmask, sizeof(e->hostmask), "%s", mask);
         e->auth_gen = 0;
+        e->enf_check = true; /* CE-7: the new hostmask is globbed */
         chanflood_event(state, c->name, mask, FL_NICK, false);
+        /* queued nick-targeted jobs follow the member, or a held kick would
+         * miss them (and could hit whoever takes the freed nick; CE-1) */
+        for (int ji = 0; ji < MAX_PENDING_JOBS; ji++) {
+          pending_job_t *j = &state->jobs[ji];
+          if (!j->used || strcmp(j->chan, c->name) != 0) continue;
+          if (j->act != JA_KICK && j->act != JA_DEOP && j->act != JA_DEHALF &&
+              j->act != JA_REOP)
+            continue;
+          if (irc_casecmp(j->target, old_nick) == 0)
+            usnprintf(j->target, sizeof(j->target), "%s", new_nick);
+        }
       }
     } else {
+      leaving(state, c, old_nick);
       rremove(c, old_nick);
     }
     c->enf_dirty = true;
@@ -1253,10 +1342,12 @@ void chanenf_on_nick(bot_state_t *state, const char *old_nick,
 
 /* --- MODE events (who did what) --------------------------------------------- */
 
+/* all = every authorised member; else only the ones marked enf_check (CE-7) */
 static bool ban_hits_authorised(bot_state_t *state, const chan_t *c,
-                                const char *mask) {
+                                const char *mask, bool all) {
   for (int i = 0; i < c->roster_count; i++)
-    if (entry_authorised(state, c->name, &c->roster[i]) &&
+    if ((all || c->roster[i].enf_check) &&
+        entry_authorised(state, c->name, &c->roster[i]) &&
         auth_wildcard_match(mask, c->roster[i].hostmask))
       return true;
   return false;
@@ -1315,7 +1406,7 @@ static void on_mode(bot_state_t *state, const char *chan, const char *prefix,
     } else if (user_src && adding && ch == 'b' && a &&
                safe_token(a, BAN_MASK_MAX)) {
       chanflood_event(state, c->name, prefix, FL_BAN,
-                      ban_hits_authorised(state, c, a));
+                      ban_hits_authorised(state, c, a, true));
     }
     if (ch == 'o' && a && valid_nick(state, a)) {
       roster_entry_t *e = rfind(c, a);
@@ -1345,7 +1436,7 @@ static void on_mode(bot_state_t *state, const char *chan, const char *prefix,
         reban_narrowed(state, c, a,
                        src_me || (user_src && auth_trusted_bot_by_host(state, prefix) != NULL));
       if (adding && a && rev && !revenged && src_unauth && !src_me &&
-          safe_token(a, BAN_MASK_MAX) && ban_hits_authorised(state, c, a)) {
+          safe_token(a, BAN_MASK_MAX) && ban_hits_authorised(state, c, a, true)) {
         revenged = true;
         revenge(state, c, prefix);
       }
@@ -1385,35 +1476,43 @@ static void on_mode(bot_state_t *state, const char *chan, const char *prefix,
 /* --- the state sweep ---------------------------------------------------------- */
 
 /* The unauthorised members `mask` matches (up to max into hits; the count is
- * of all).  auth_hit, when given, is set if an authorised member matches it
- * too.  Authorisation is the roster's cached bit, so this is one wildcard
- * match per member. */
+ * of all).  all = every member, else only the ones marked enf_check (CE-7).
+ * auth_hit, when given, is set if an authorised member matches it too; that
+ * always looks at every authorised member, and only once something matched.
+ * Authorisation is the roster's cached bit, so this is one wildcard match per
+ * member looked at. */
 static int unauth_match(bot_state_t *state, const chan_t *c, const char *mask,
-                        const roster_entry_t **hits, int max, bool *auth_hit) {
+                        const roster_entry_t **hits, int max, bool *auth_hit,
+                        bool all) {
   int n = 0;
   if (auth_hit)
     *auth_hit = false;
   for (int i = 0; i < c->roster_count; i++) {
     const roster_entry_t *e = &c->roster[i];
-    if (entry_authorised(state, c->name, e)) {
-      if (auth_hit && !*auth_hit && auth_wildcard_match(mask, e->hostmask))
-        *auth_hit = true;
+    if (!all && !e->enf_check)
       continue;
-    }
+    if (entry_authorised(state, c->name, e))
+      continue;
     if (!auth_wildcard_match(mask, e->hostmask))
       continue;
     if (n < max)
       hits[n] = e;
     n++;
   }
+  if (auth_hit && n > 0)
+    *auth_hit = ban_hits_authorised(state, c, mask, true);
   return n;
 }
 
 /* Queue kicks for the matched members, at most ENF_KICKS_PER_SWEEP per
- * channel per ban sweep; one whose KICK is still pending does not count. */
+ * channel per ban sweep; one whose KICK is still pending does not count.
+ * Every matched member keeps its CE-7 mark for the next sweep (enf_retry):
+ * the ones past the cap, a pending or refused KICK, a holder that died. */
 static void sweep_kicks(bot_state_t *state, chan_t *c,
                         const roster_entry_t **hits, int n, const char *reason,
                         int *kicks) {
+  for (int h = 0; h < n && h < MAX_ROSTER_SIZE; h++)
+    roster_cache(hits[h])->enf_retry = true;
   for (int h = 0; h < n && h < MAX_ROSTER_SIZE && *kicks < ENF_KICKS_PER_SWEEP;
        h++) {
     char nk[MAX_MEMBER_NICK];
@@ -1425,29 +1524,51 @@ static void sweep_kicks(bot_state_t *state, chan_t *c,
   }
 }
 
+/* The ban steps of the sweep.  CE-7: a ban or a member is globbed only when
+ * it is marked (a new ban, a member who joined / was renamed / has a new
+ * hostmask, a match still waiting for its kick or unban) unless the channel
+ * wants a full pass (c->enf_all: backstop, own +o, 315, 368, settings or auth
+ * change, an authorised member leaving).  With nothing marked no glob runs. */
 static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
   if (!c->ban_list_known)
     return;
   bool protect = chancfg_get(state, c, CS_PROTECTOPS) != 0;
   bool enforce = chancfg_get(state, c, CS_ENFORCEBANS) != 0;
   bool dyn = chancfg_get(state, c, CS_DYNAMICBANS) != 0;
-  long idle = chancfg_get(state, c, CS_BANIDLE) * 60;
   int kicks = 0;
   /* a job that runs now sends through irc_printf, which can drop the link
    * and free c->bans: masks are copied out before every job_submit */
   char bm[BAN_MASK_MAX + 1];
+  unsigned ag = auth_epoch(state);
+  if (c->enf_auth_gen != ag) {
+    c->enf_auth_gen = ag;
+    c->enf_all = true;
+  }
+  bool all = c->enf_all;
+  bool anym = all;
+  for (int i = 0; i < c->roster_count && !anym; i++)
+    anym = c->roster[i].enf_check;
 
-  /* (a) bans on the channel that match an authorised member (§6.2 step 5) */
+  /* (a) bans on the channel that match an authorised member (§6.2 step 5):
+   * a marked ban against every authorised member, the rest against the
+   * marked ones */
   if (protect)
     for (int i = 0; i < c->ban_count; i++) {
       if (strlen(c->bans[i].mask) > BAN_MASK_MAX)
         continue;
+      bool ball = all || c->bans[i].enf_check;
+      if (!ball && !anym)
+        continue;
       usnprintf(bm, sizeof(bm), "%s", c->bans[i].mask);
-      if (ban_hits_authorised(state, c, bm))
+      if (ban_hits_authorised(state, c, bm, ball)) {
+        c->bans[i].enf_retry = true; /* until it is gone */
         job_submit(state, c, JA_UNBAN, bm, "protectops");
+      }
     }
 
-  /* (b) the network list for this channel */
+  /* (b) the network list for this channel (records carry no mark: a new or
+   * changed one moves cfg_gen, which makes this a full pass); banidle lifts
+   * are minute_sweep's (banidle_sweep) */
   const cfg_ban_t *recs[MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS];
   int nrec = chancfg_bans_for(state, c->name, recs, MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS);
   int order[MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS];
@@ -1466,7 +1587,7 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
   int room = isupport_ban_cap(state) - c->ban_count;
   for (int k = 0; k < nrec; k++) {
     const cfg_ban_t *r = recs[order[k]];
-    if (!safe_token(r->mask, BAN_MASK_MAX))
+    if (!safe_mask(r->mask, BAN_MASK_MAX))
       continue;
     char rreason[BAN_REASON_MAX + 1];
     usnprintf(bm, sizeof(bm), "%s", r->mask);
@@ -1476,10 +1597,9 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
     ban_track_t *t = track_get(state, c->name, bm, now);
     if (t->checked_at && now - t->checked_at < 60 && !t->overlap_ok)
       continue; /* known to hit a bot / operator: neither set nor kick */
-    time_t last_match = t->last_match;
     bool live = live_has_ban(c, bm);
     const roster_entry_t *hits[MAX_ROSTER_SIZE];
-    int nhit = unauth_match(state, c, bm, hits, MAX_ROSTER_SIZE, NULL);
+    int nhit = anym ? unauth_match(state, c, bm, hits, MAX_ROSTER_SIZE, NULL, all) : 0;
     bool match = nhit > 0;
     if (match) {
       t->last_match = now;
@@ -1502,12 +1622,8 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
         }
       }
     }
-    if (!keep) {
-      if (match && !live)
-        job_submit(state, c, JA_BAN_MASK, bm, rreason);
-      else if (live && !match && idle > 0 && now - last_match >= idle)
-        job_submit(state, c, JA_UNBAN, bm, "banidle");
-    }
+    if (!keep && match && !live)
+      job_submit(state, c, JA_BAN_MASK, bm, rreason);
     if (match)
       sweep_kicks(state, c, hits, nhit, rreason[0] ? rreason : "banned", &kicks);
   }
@@ -1529,19 +1645,68 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
 
   /* (d) +enforcebans: anyone's ban kicks the unauthorised members it matches,
    * except a ban that also hits an authorised member: step (a) takes that one
-   * off, and it must not be used to kick in the meantime */
+   * off, and it must not be used to kick in the meantime.  A marked ban is
+   * globbed against every member, the rest against the marked ones. */
   if (enforce) {
     for (int i = 0; i < c->ban_count; i++) {
       const roster_entry_t *hits[MAX_ROSTER_SIZE];
-      if (!safe_token(c->bans[i].mask, BAN_MASK_MAX))
+      if (!safe_mask(c->bans[i].mask, BAN_MASK_MAX))
+        continue;
+      bool ball = all || c->bans[i].enf_check;
+      if (!ball && !anym)
         continue;
       usnprintf(bm, sizeof(bm), "%s", c->bans[i].mask);
       bool auth_hit;
-      int nhit = unauth_match(state, c, bm, hits, MAX_ROSTER_SIZE, &auth_hit);
+      int nhit = unauth_match(state, c, bm, hits, MAX_ROSTER_SIZE, &auth_hit, ball);
       if (nhit == 0 || auth_hit)
         continue;
       sweep_kicks(state, c, hits, nhit, "banned", &kicks);
     }
+  }
+
+  /* the marks are spent; a match still waiting keeps its own */
+  for (int i = 0; i < c->roster_count; i++) {
+    c->roster[i].enf_check = c->roster[i].enf_retry;
+    c->roster[i].enf_retry = false;
+  }
+  for (int i = 0; i < c->ban_count; i++) {
+    c->bans[i].enf_check = c->bans[i].enf_retry;
+    c->bans[i].enf_retry = false;
+  }
+  c->enf_all = false;
+}
+
+/* +dynamicbans / banidle (CE-7: moved from ban_sweep (b) to the minute):
+ * a dynamic ban that is set and has matched no unauthorised member for
+ * banidle minutes is lifted.  A member still matching it carries a mark, and
+ * each ban sweep refreshes last_match; one glob of the record guards the
+ * lift. */
+static void banidle_sweep(bot_state_t *state, chan_t *c, time_t now) {
+  if (!c->i_am_opped || !c->ban_list_known || !chancfg_get(state, c, CS_DYNAMICBANS))
+    return;
+  long idle = chancfg_get(state, c, CS_BANIDLE) * 60;
+  if (idle <= 0)
+    return;
+  const cfg_ban_t *recs[MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS];
+  int nrec = chancfg_bans_for(state, c->name, recs, MAX_BANS_PER_CHAN + MAX_GLOBAL_BANS);
+  char bm[BAN_MASK_MAX + 1];
+  for (int k = 0; k < nrec; k++) {
+    const cfg_ban_t *r = recs[k];
+    if (!safe_mask(r->mask, BAN_MASK_MAX) || strchr(r->flags, 's'))
+      continue;
+    usnprintf(bm, sizeof(bm), "%s", r->mask);
+    if (!live_has_ban(c, bm))
+      continue;
+    ban_track_t *t = track_get(state, c->name, bm, now);
+    if (t->checked_at && now - t->checked_at < 60 && !t->overlap_ok)
+      continue;
+    if (now - t->last_match < idle)
+      continue;
+    if (unauth_match(state, c, bm, NULL, 0, NULL, true) > 0) {
+      t->last_match = now;
+      continue;
+    }
+    job_submit(state, c, JA_UNBAN, bm, "banidle");
   }
 }
 
@@ -1564,8 +1729,10 @@ static void chan_sweep(bot_state_t *state, chan_t *c, time_t now) {
   /* +bitch: unauthorised ops already there when we got ops / settings changed */
   if (c->enf_ops_check) {
     c->enf_ops_check = false;
+    c->enf_all = true; /* CE-7: own +o, 315, settings change */
     if (chancfg_get(state, c, CS_BITCH)) {
       bool has_h = strchr(state->isup.prefix_modes, 'h') != NULL;
+      deal_batch(true);
       for (int i = 0; i < c->roster_count; i++) {
         const roster_entry_t *e = &c->roster[i];
         char nk[MAX_MEMBER_NICK];
@@ -1577,6 +1744,7 @@ static void chan_sweep(bot_state_t *state, chan_t *c, time_t now) {
         if (has_h && e->is_halfop)
           job_submit(state, c, JA_DEHALF, nk, "bitch");
       }
+      deal_batch(false);
     }
   }
   if (chancfg_get(state, c, CS_ENFORCEMODES) && c->live_known) {
@@ -1606,6 +1774,9 @@ static void minute_sweep(bot_state_t *state, time_t now) {
         strcmp(b.setter, state->bot_uuid) == 0)
       chancfg_bot_ban(state, b.chan, b.mask, 0, NULL, NULL, true);
   }
+  for (chan_t *c = state->chanlist; c; c = c->next)
+    if (c->is_managed && c->status == C_IN)
+      banidle_sweep(state, c, now);
   /* idle clocks of bans that are gone from every list */
   for (int i = 0; i < state->ban_track_count; i++) {
     ban_track_t *t = &state->ban_track[i];
@@ -1638,7 +1809,7 @@ static void tick(bot_state_t *state) {
   if (!(state->status & S_CONNECTED))
     return;
   time_t now = time(NULL);
-  long long ms = now_ms();
+  long long ms = flood_now_ms();
   bool all = state->cfg_gen != state->enf_seen_gen;
   state->enf_seen_gen = state->cfg_gen;
   for (chan_t *c = state->chanlist; c; c = c->next) {
@@ -1647,6 +1818,11 @@ static void tick(bot_state_t *state) {
     if (all) {
       c->enf_dirty = true;
       c->enf_ops_check = true;
+    }
+    if (ms - c->enf_full_ms >= (long long)ENF_FULL_SECS * 1000) {
+      c->enf_full_ms = ms; /* CE-7 backstop */
+      c->enf_all = true;
+      c->enf_dirty = true;
     }
     bool due = ms - c->enf_last_sweep_ms >= (long long)ENF_SWEEP_SECS * 1000;
     if ((c->enf_dirty && ms - c->enf_last_sweep_ms >= ENF_RESWEEP_MS) || due) {

@@ -49,13 +49,24 @@ void sendq_init(bot_state_t *state) {
   sendq_clear(state);
 }
 
+/* Free a queued line, wiping it first: it can carry a channel key
+ * (JOIN #c key, MODE +k) (SQ-2). */
+static void line_free(char *s) {
+  if (!s) return;
+  secure_wipe(s, strlen(s));
+  free(s);
+}
+
 /* Drop everything and refill the burst.  Called when the link goes away, so
  * a new connection starts with a full bucket and an empty queue. */
 void sendq_clear(bot_state_t *state) {
   sendq_t *q = &state->sendq;
   for (int l = 0; l < SENDQ_LANES; l++) {
-    for (int i = 0; i < q->count[l]; i++)
-      free(q->q[l][(q->head[l] + i) % MAX_SENDQ]);
+    for (int i = 0; i < q->count[l]; i++) {
+      char **slot = &q->q[l][(q->head[l] + i) % MAX_SENDQ];
+      line_free(*slot);
+      *slot = NULL;
+    }
     q->head[l] = 0;
     q->count[l] = 0;
   }
@@ -126,7 +137,7 @@ static bool mode_is_query(const char *line) {
   return false;
 }
 
-int sendq_lane_of(const char *line) {
+static int sendq_lane_of(const char *line) {
   size_t vl = strcspn(line, " \r\n");
   if ((vl == 4 && (strncasecmp(line, "PONG", 4) == 0 ||
                    strncasecmp(line, "PING", 4) == 0 ||
@@ -166,7 +177,7 @@ static bool make_room(bot_state_t *state, int lane) {
     victim = SENDQ_LANE_PROT; /* the oldest protection line is the stale one */
   if (victim < 0)
     return false;
-  free(lane_pop(q, victim));
+  line_free(lane_pop(q, victim));
   q->dropped++;
   return true;
 }
@@ -180,8 +191,18 @@ int sendq_enqueue(bot_state_t *state, const char *line, int len) {
   /* An IRC line is at most 512 bytes with CRLF; the server would cut it there
    * anyway.  Cutting here bounds what the queue can hold. */
   int body = len - 2;
-  if (body > SENDQ_LINE_MAX)
-    body = SENDQ_LINE_MAX;
+  if (body > SENDQ_LINE_MAX) {
+    /* never ends in half a UTF-8 character; one debug line, not a flood (SQ-1) */
+    body = (int)utf8_cut(line, SENDQ_LINE_MAX);
+    static time_t cut_said;
+    time_t nowt = time(NULL);
+    if (nowt != cut_said) {
+      cut_said = nowt;
+      int vl = (int)strcspn(line, " \r\n");
+      log_message(L_DEBUG, state, "[SENDQ] A %.*s line over %d bytes was cut\n",
+                  vl > 16 ? 16 : vl, line, SENDQ_LINE_MAX);
+    }
+  }
   /* The sweep asks for the same KICK / MODE again while the first is still
    * waiting for its turn: one copy in the queue is enough. */
   if (lane == SENDQ_LANE_PROT) {
@@ -287,6 +308,7 @@ static char *take_protection(bot_state_t *state, size_t *out_len) {
   mode_item_t first;
   char *head = q->q[lane][q->head[lane]];
   if (!mode_item_parse(head, &first)) {
+    secure_wipe(&first, sizeof(first));
     char *s = lane_pop(q, lane);
     *out_len = strlen(s);
     return s;
@@ -302,18 +324,28 @@ static char *take_protection(bot_state_t *state, size_t *out_len) {
   while (n < limit && n < q->count[lane]) {
     mode_item_t it;
     char *nxt = q->q[lane][(q->head[lane] + n) % MAX_SENDQ];
+    /* the parsed copies can hold a channel key (+k): wiped on every path
+     * (review 2026-12-17 RSQ-2) */
     if (!mode_item_parse(nxt, &it) ||
-        irc_casecmp(it.chan, first.chan) != 0)
+        irc_casecmp(it.chan, first.chan) != 0) {
+      secure_wipe(&it, sizeof(it));
       break;
+    }
     size_t add = 2 + strlen(it.arg) + 1;
-    if (est + add > 400)
+    if (est + add > 400) {
+      secure_wipe(&it, sizeof(it));
       break;
+    }
     est += add;
     items[n++] = it;
+    secure_wipe(&it, sizeof(it));
   }
   char *out = malloc(est + 16);
-  if (!out)
+  if (!out) {
+    secure_wipe(items, sizeof(items));
+    secure_wipe(&first, sizeof(first));
     return NULL;
+  }
   size_t o = (size_t)usnprintf(out, est + 16, "MODE %s ", first.chan);
   char cur = 0;
   for (int i = 0; i < n; i++) {
@@ -334,8 +366,10 @@ static char *take_protection(bot_state_t *state, size_t *out_len) {
   out[o++] = '\r';
   out[o++] = '\n';
   out[o] = '\0';
+  secure_wipe(items, sizeof(items));
+  secure_wipe(&first, sizeof(first));
   for (int i = 0; i < n; i++)
-    free(lane_pop(q, lane));
+    line_free(lane_pop(q, lane));
   *out_len = o;
   return out;
 }
@@ -366,7 +400,7 @@ int sendq_drain(bot_state_t *state) {
       break;
     q->credit_ms -= q->interval_ms;
     int rc = irc_write_raw(state, line, (int)len);
-    free(line);
+    line_free(line);
     if (rc < 0)
       return sent; /* irc_write_raw disconnected and cleared the queue */
     sent++;

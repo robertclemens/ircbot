@@ -1,6 +1,6 @@
 /* bot-auth.c — command-line client for ircbot's key-based admin/oper protocol
- * (~A2A auth request, ~A2K lockbox, ~A2 / ~A2S sealed command, ~A2R sealed
- * reply).  Also the backend
+ * (~A2A auth request, ~A2K lockbox, ~A2S sealed command, ~A2R sealed
+ * reply; the plain-reply ~A2 command is refused by bots since 2.5.7).  Also the backend
  * that bot-auth.mrc drives for mIRC (as bot-auth.exe).  Only dependency is
  * libcrypto.  Protocol: irchub/docs/passwordless.md §4; the bot side is
  * ircbot/commands.c (a2_handle_auth / a2_open_command).  Passphrase-protected
@@ -20,15 +20,17 @@
  *          "<bot pubkey> <fingerprint>".  With --pin, the bot key is checked
  *          against / recorded in pinfile ("<lc botnick> <pubkey>" lines).
  *   bot-auth cmd <keyfile> <botnick> <yournick> <botpubkey|@file>
- *                [--sealed <replykeyfile>]
+ *                --sealed <replykeyfile>
  *       -> reads ONE command line from stdin (never argv: ps(1) would show
- *          it) and prints "~A2 <b64>"; send it:  /quote PRIVMSG <bot> :<line>
- *          With --sealed it prints "~A2S <b64>" instead, which asks the bot
- *          to seal its replies, and writes that command's reply key to
- *          replykeyfile (created 0600; delete it when done).
- *   bot-auth reply <replykeyfile> <botnick> <yournick>
+ *          it) and prints "~A2S <b64>"; send it:  /quote PRIVMSG <bot> :<line>
+ *          The bot seals its replies to it (~A2R); that command's reply key
+ *          is written to replykeyfile (created 0600; delete it when done).
+ *          --sealed is required: bots refuse the plain-reply ~A2 since 2.5.7.
+ *   bot-auth reply <replykeyfile> <botnick> <yournick> [<replykeyfile>...]
  *       -> reads the bot's reply lines (raw IRC lines or just "~A2R <b64>")
- *          from stdin and prints each reply in plaintext.
+ *          from stdin and prints each reply in plaintext.  Each line is
+ *          tried with every key file given (up to 8: the replies to several
+ *          commands, as mIRC collects them).
  *   bot-auth fp <pubkey|file>
  *       -> prints the key fingerprint (compare with the bot's 'status').
  *   bot-auth unlock <keyfile> [--expire <1h|30m|6h|1d|secs|never>]
@@ -77,6 +79,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -95,7 +98,6 @@
 
 #define A2A_LABEL "ircbot-A2A-v1"
 #define A2K_LABEL "ircbot-A2K-v1"
-#define A2_LABEL  "ircbot-A2-v1"
 #define A2S_LABEL "ircbot-A2S-v1"
 #define A2R_LABEL "ircbot-A2R-v1"
 #define A2R_PT_MAX 264           /* "<seq>:<more>:" + up to 240 bytes of text */
@@ -134,11 +136,14 @@ static int b64dec(const char *in, unsigned char *out, int cap) {
   return len;
 }
 
-static void lc_copy(char *out, size_t cap, const char *in) {
+/* ASCII-lowercase `in` into out.  False when it is empty or does not fit
+ * (a nick the bot's a2_context refuses too; BA-11). */
+static bool lc_copy(char *out, size_t cap, const char *in) {
   size_t i = 0;
   for (; in[i] && i + 1 < cap; i++)
     out[i] = (in[i] >= 'A' && in[i] <= 'Z') ? (char)(in[i] + 32) : in[i];
   out[i] = '\0';
+  return i > 0 && in[i] == '\0';
 }
 
 static void fingerprint(const unsigned char pub[KEY_LEN], char out[20]) {
@@ -152,9 +157,17 @@ static void fingerprint(const unsigned char pub[KEY_LEN], char out[20]) {
            h[3], h[4], h[5], h[6], h[7]);
 }
 
+/* fopen without a stdio buffer: the line read from a secret file is not left
+ * in a freed 4 KiB FILE buffer (review BA-5). */
+static FILE *fopen_unbuf(const char *path, const char *mode) {
+  FILE *f = fopen(path, mode);
+  if (f) (void)setvbuf(f, NULL, _IONBF, 0);
+  return f;
+}
+
 /* First line of a file, whitespace-trimmed. */
 static bool read_first_line(const char *path, char *out, size_t cap) {
-  FILE *f = fopen(path, "r");
+  FILE *f = fopen_unbuf(path, "r");
   if (!f) return false;
   bool ok = fgets(out, (int)cap, f) != NULL;
   fclose(f);
@@ -218,8 +231,7 @@ static bool gcm(bool enc, const unsigned char key[32], const unsigned char iv[12
 static size_t context(unsigned char *buf, size_t cap, const char *label,
                       const char *bot, const char *me, const char *extra) {
   char b[64], m[64];
-  lc_copy(b, sizeof(b), bot);
-  lc_copy(m, sizeof(m), me);
+  if (!lc_copy(b, sizeof(b), bot) || !lc_copy(m, sizeof(m), me)) return 0;
   int n = extra ? snprintf((char *)buf, cap, "%s%c%s%c%s%c%s", label, 0, b, 0, m, 0, extra)
                 : snprintf((char *)buf, cap, "%s%c%s%c%s", label, 0, b, 0, m);
   return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
@@ -354,6 +366,27 @@ static int tty_fd = -1;
 static struct termios tty_saved;
 static volatile sig_atomic_t tty_echo_off = 0;
 
+static struct termios tty_noecho;
+
+/* Ctrl-Z at the prompt: hand the terminal back as it was, stop, and on resume
+ * turn echo off again so the rest of the passphrase is not shown (review BA-4,
+ * as readpassphrase(3)). */
+static void on_prompt_stop(int sig) {
+  if (tty_echo_off) (void)tcsetattr(tty_fd, TCSAFLUSH, &tty_saved);
+  struct sigaction dfl, mine;
+  memset(&dfl, 0, sizeof(dfl));
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  (void)sigaction(sig, &dfl, &mine);
+  sigset_t s;
+  sigemptyset(&s);
+  sigaddset(&s, sig);
+  (void)sigprocmask(SIG_UNBLOCK, &s, NULL);
+  (void)raise(sig); /* stops here until SIGCONT */
+  (void)sigaction(sig, &mine, NULL);
+  if (tty_echo_off) (void)tcsetattr(tty_fd, TCSAFLUSH, &tty_noecho);
+}
+
 static void on_prompt_signal(int sig) {
   if (tty_echo_off) (void)tcsetattr(tty_fd, TCSAFLUSH, &tty_saved);
   _exit(128 + sig);
@@ -375,9 +408,14 @@ static int read_secret(const char *prompt, char *buf, size_t cap) {
   (void)sigaction(SIGTERM, &sa, NULL);
   (void)sigaction(SIGHUP, &sa, NULL);
   (void)sigaction(SIGQUIT, &sa, NULL);
+  sa.sa_handler = on_prompt_stop;
+  (void)sigaction(SIGTSTP, &sa, NULL);
+  (void)sigaction(SIGTTIN, &sa, NULL);
+  (void)sigaction(SIGTTOU, &sa, NULL);
   struct termios t = tty_saved;
   t.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
   t.c_lflag |= ICANON;
+  tty_noecho = t;
   tty_echo_off = 1;
   if (tcsetattr(tty_fd, TCSAFLUSH, &t) != 0) { tty_echo_off = 0; return -1; }
   put_fd(tty_fd, prompt, strlen(prompt));
@@ -404,8 +442,15 @@ static int read_secret(const char *prompt, char *buf, size_t cap) {
 /* A passphrase from the first line of a file only its owner can read. */
 static int file_secret(const char *path, char *buf, size_t cap) {
   struct stat st;
+#ifndef _WIN32
+  int sfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); /* never through a symlink */
+  FILE *f = sfd >= 0 ? fdopen(sfd, "rb") : NULL;
+  if (!f && sfd >= 0) close(sfd);
+#else
   FILE *f = fopen(path, "rb");
+#endif
   if (!f) return -1;
+  (void)setvbuf(f, NULL, _IONBF, 0);
 #ifndef _WIN32
   if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || (st.st_mode & 0077)) {
     fclose(f);
@@ -545,6 +590,8 @@ static bool hc_io(hconn_t c, void *buf, size_t n, bool wr) {
     if (!r && GetLastError() == ERROR_IO_PENDING) {
       if (WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0) {
         CancelIo(c);
+        /* wait for the cancelled I/O to finish before ov leaves scope (BA-6) */
+        (void)GetOverlappedResult(c, &ov, &d, TRUE);
         ok = false;
         break;
       }
@@ -637,7 +684,7 @@ static void load_key_ex(const char *path, userkey_t *k, bool use_holder, const c
   memset(k, 0, sizeof(*k));
   if (stat(path, &st) != 0) die(1, "cannot read the key file");
   char line[IRCKEY_LINE_MAX + 2];
-  FILE *f = fopen(path, "r");
+  FILE *f = fopen_unbuf(path, "r");
   if (!f || !fgets(line, sizeof(line), f)) die(1, "cannot read the key file");
   fclose(f);
   line[strcspn(line, "\r\n")] = '\0';
@@ -715,11 +762,11 @@ static bool key_dh(const userkey_t *k, const unsigned char peer[32], unsigned ch
 }
 
 /* A bot public key given inline (88 chars) or as @file. */
-static void load_pub(const char *arg, unsigned char pub[KEY_LEN]) {
+static void load_pub(const char *arg, bool file_fallback, unsigned char pub[KEY_LEN]) {
   char line[256];
   if (arg[0] == '@') {
     if (!read_first_line(arg + 1, line, sizeof(line))) die(1, "cannot read the pubkey file");
-  } else if (!read_first_line(arg, line, sizeof(line))) {
+  } else if (!file_fallback || !read_first_line(arg, line, sizeof(line))) {
     snprintf(line, sizeof(line), "%s", arg);
   }
   if (strlen(line) != KEY_B64 || b64dec(line, pub, KEY_LEN) != KEY_LEN)
@@ -760,6 +807,14 @@ static int pin_check(const char *pinfile, const char *bot,
   lc_copy(lbot, sizeof(lbot), bot);
   FILE *f = fopen(pinfile, "r");
   if (f) {
+#ifndef _WIN32
+    /* a pin file others can write could carry a pre-pinned MITM key (BA-10) */
+    struct stat pst;
+    if (fstat(fileno(f), &pst) != 0 || pst.st_uid != getuid() || (pst.st_mode & 022)) {
+      fclose(f);
+      die(1, "the pin file must be owned by you and not writable by others");
+    }
+#endif
     char line[256];
     while (fgets(line, sizeof(line), f)) {
       char n[64] = {0}, k[128] = {0};
@@ -787,8 +842,8 @@ static int pin_check(const char *pinfile, const char *bot,
   umask(old);
 #endif
   if (!f) die(1, "cannot write the pin file");
-  fprintf(f, "%s %s\n", lbot, want);
-  fclose(f);
+  bool werr = fprintf(f, "%s %s\n", lbot, want) < 0;
+  if (fclose(f) != 0 || werr) die(1, "cannot write the pin file");
   return 0;
 }
 
@@ -823,14 +878,17 @@ static int cmd_open(const char *keyfile, const char *bot, const char *me,
   return 0;
 }
 
-/* With rkfile: a ~A2S frame, and its reply key HKDF(ikm, eph_pub, A2R_LABEL ||
- * user_x || bot_x) written to rkfile (0600) for `bot-auth reply`. */
+/* A ~A2S frame, and its reply key HKDF(ikm, eph_pub, A2R_LABEL || user_x ||
+ * bot_x) written to rkfile (0600) for `bot-auth reply`. */
 static int cmd_cmd(const char *keyfile, const char *bot, const char *me,
                    const char *botpub, const char *rkfile) {
-  const char *label = rkfile ? A2S_LABEL : A2_LABEL;
+  const char *label = A2S_LABEL;
   unsigned char bpub[KEY_LEN];
-  load_pub(botpub, bpub);
+  load_pub(botpub, false, bpub);
   char line_in[MAX_CMD + 2];
+  /* unbuffered: the command (it may carry a key) is read straight into
+   * line_in, which is wiped, never into stdio's buffer (review RBA-6) */
+  (void)setvbuf(stdin, NULL, _IONBF, 0);
   if (!fgets(line_in, sizeof(line_in), stdin)) die(1, "no command on stdin");
   size_t cl = strcspn(line_in, "\r\n");
   if (cl == strlen(line_in) && !feof(stdin)) die(1, "command too long");
@@ -869,9 +927,11 @@ static int cmd_cmd(const char *keyfile, const char *bot, const char *me,
        hkdf(ikm, 64, eph_pub, 32, info, il + 64, key) &&
        RAND_bytes(frame + 32, 12) == 1 &&
        gcm(true, key, frame + 32, aad, al, (unsigned char *)pt, pl, frame + 44, tag);
-  if (ok && rkfile) {
+  if (ok) {
     il = strlen(A2R_LABEL);
     memcpy(info, A2R_LABEL, il);
+    memcpy(info + il, k.pub + 32, 32);
+    memcpy(info + il + 32, bpub + 32, 32);
     ok = hkdf(ikm, 64, eph_pub, 32, info, il + 64, rk);
   }
   OPENSSL_cleanse(&k, sizeof(k));
@@ -885,48 +945,73 @@ static int cmd_cmd(const char *keyfile, const char *bot, const char *me,
   int fl = 44 + pl + 16;
   char out[1024];
   if (b64enc(frame, fl, out, sizeof(out)) < 0) die(2, "encoding failed");
-  if (strlen(out) + (rkfile ? 5 : 4) > MAX_LINE)
+  if (strlen(out) + 5 > MAX_LINE)
     die(1, "command too long for one IRC line (keep it under ~200 chars)");
-  if (rkfile) {
+  {
     char rb[64];
     b64enc(rk, 32, rb, sizeof(rb));
     OPENSSL_cleanse(rk, sizeof(rk));
 #ifndef _WIN32
     mode_t old = umask(077);
 #endif
-    FILE *f = fopen(rkfile, "w");
 #ifndef _WIN32
+    /* A fresh file only, never through a symlink or into a pre-made file
+     * (review BA-2): the key is per command, so an existing one is an error. */
+    int rfd = open(rkfile, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int rerr = errno;
+    FILE *f = rfd >= 0 ? fdopen(rfd, "w") : NULL;
+    if (!f && rfd >= 0) close(rfd);
     umask(old);
-    if (f) (void)fchmod(fileno(f), 0600);
+    if (!f && rfd < 0 && rerr == EEXIST)
+      die(1, "the reply key file already exists: remove it or pick another name");
+#else
+    FILE *f = fopen(rkfile, "w");
 #endif
-    bool wrote = f && fprintf(f, "%s\n", rb) > 0;
+    /* unbuffered, and fputs not fprintf (no formatting buffer): the reply
+     * key goes straight to the file, never into a stdio buffer (RBA-4) */
+    if (f) (void)setvbuf(f, NULL, _IONBF, 0);
+    bool wrote = f && fputs(rb, f) >= 0 && fputc('\n', f) != EOF;
     if (f && fclose(f) != 0) wrote = false;
     OPENSSL_cleanse(rb, sizeof(rb));
     if (!wrote) die(1, "cannot write the reply key file");
   }
-  printf("%s %s\n", rkfile ? "~A2S" : "~A2", out);
+  printf("~A2S %s\n", out);
   return 0;
 }
 
-/* Open the bot's ~A2R replies to one ~A2S command (its reply key in rkfile):
- * "<seq>:<more>:<text>" pieces, seq rising (a repeat is dropped), pieces with
- * more = 1 joined to the next.  Control bytes are shown as '?'.  Exit 2 if any
- * ~A2R line did not open. */
-static int cmd_reply(const char *rkfile, const char *bot, const char *me) {
+#define REPLY_KEYS_MAX 8
+
+/* Open the bot's ~A2R replies to ~A2S commands (their reply keys in rkfiles,
+ * each line tried with every key): "<seq>:<more>:<text>" pieces, seq rising
+ * (a repeat is dropped), pieces with more = 1 joined to the next.  Control
+ * bytes are shown as '?'.  Exit 2 if any ~A2R line did not open. */
+static int cmd_reply(const char *const *rkfiles, int nk, const char *bot, const char *me) {
   char line[2048];
-  unsigned char rk[32];
-  if (!read_first_line(rkfile, line, sizeof(line))) die(1, "cannot read the reply key file");
-  int kl = b64dec(line, rk, sizeof(rk));
-  OPENSSL_cleanse(line, sizeof(line));
-  if (kl != 32) die(1, "not a reply key file (from bot-auth cmd --sealed)");
+  unsigned char rks[REPLY_KEYS_MAX][32];
+  if (nk < 1 || nk > REPLY_KEYS_MAX) die(1, "give 1 to 8 reply key files");
+  for (int k = 0; k < nk; k++) {
+    if (!read_first_line(rkfiles[k], line, sizeof(line))) {
+      OPENSSL_cleanse(rks, sizeof(rks));
+      die(1, "cannot read the reply key file");
+    }
+    int kl = b64dec(line, rks[k], sizeof(rks[k]));
+    OPENSSL_cleanse(line, sizeof(line));
+    if (kl != 32) {
+      OPENSSL_cleanse(rks, sizeof(rks));
+      die(1, "not a reply key file (from bot-auth cmd --sealed)");
+    }
+  }
   unsigned char aad[160];
   size_t al = context(aad, sizeof(aad), A2R_LABEL, bot, me, NULL);
   if (!al) die(1, "bot nick or your nick too long");
 
+  /* seq counts per command, so per key; one joined line, closed when the
+   * next piece is another command's */
   char joined[8192];
   size_t jl = 0;
-  unsigned long next = 0;
-  bool seen = false;
+  unsigned long next[REPLY_KEYS_MAX] = {0};
+  bool seen[REPLY_KEYS_MAX] = {false};
+  int last = -1;
   int bad = 0;
   while (fgets(line, sizeof(line), stdin)) {
     char *p = strstr(line, "~A2R ");
@@ -936,8 +1021,10 @@ static int cmd_reply(const char *rkfile, const char *bot, const char *me) {
     unsigned char fr[A2R_PT_MAX + 28 + 4], pt[A2R_PT_MAX + 1];
     int fl = b64dec(p, fr, sizeof(fr));
     int n = fl - 28;
-    if (fl < 28 || n > A2R_PT_MAX ||
-        !gcm(false, rk, fr, aad, al, fr + 12, n, pt, fr + fl - 16)) {
+    int k = -1;
+    for (int i = 0; i < nk && k < 0 && fl >= 28 && n <= A2R_PT_MAX; i++)
+      if (gcm(false, rks[i], fr, aad, al, fr + 12, n, pt, fr + fl - 16)) k = i;
+    if (k < 0) {
       fprintf(stderr, "bot-auth: an ~A2R line did not open (a reply to another "
                       "command, or the wrong nicks)\n");
       bad++;
@@ -951,16 +1038,17 @@ static int cmd_reply(const char *rkfile, const char *bot, const char *me) {
       bad++;
       continue;
     }
-    if (seen && seq < next) {  /* a repeat of a piece already shown */
+    if (seen[k] && seq < next[k]) {  /* a repeat of a piece already shown */
       OPENSSL_cleanse(pt, sizeof(pt));
       continue;
     }
-    if (seen && seq != next && jl) {  /* a piece went missing */
+    if (jl && (k != last || (seen[k] && seq != next[k]))) {  /* a piece went missing */
       printf("%.*s [...]\n", (int)jl, joined);
       jl = 0;
     }
-    next = seq + 1;
-    seen = true;
+    next[k] = seq + 1;
+    seen[k] = true;
+    last = k;
     for (char *t = e + 3; *t && jl < sizeof(joined) - 1; t++)
       joined[jl++] = ((unsigned char)*t < 0x20 || *t == 0x7f) ? '?' : *t;
     if (e[1] == '0') {
@@ -971,13 +1059,13 @@ static int cmd_reply(const char *rkfile, const char *bot, const char *me) {
   }
   if (jl) printf("%.*s [...]\n", (int)jl, joined);
   OPENSSL_cleanse(joined, sizeof(joined));
-  OPENSSL_cleanse(rk, sizeof(rk));
+  OPENSSL_cleanse(rks, sizeof(rks));
   return bad ? 2 : 0;
 }
 
 static int cmd_fp(const char *arg) {
   unsigned char pub[KEY_LEN];
-  load_pub(arg, pub);
+  load_pub(arg, true, pub);
   char fp[20];
   fingerprint(pub, fp);
   printf("%s\n", fp);
@@ -1091,13 +1179,16 @@ static int hold_run(time_t deadline) {
       DWORD ms = INFINITE;
       if (deadline) {
         time_t now = time(NULL);
-        ms = deadline > now ? (DWORD)((deadline - now) * 1000) : 0;
+        ms = deadline <= now ? 0 : (deadline - now) > 3600 ? 3600000 : (DWORD)((deadline - now) * 1000);
       }
       DWORD t = 0;
       if (WaitForSingleObject(ev, ms) == WAIT_OBJECT_0 && GetOverlappedResult(p, &ov, &t, FALSE))
         connected = true;
-      else
+      else {
         CancelIo(p);
+        /* the cancelled ConnectNamedPipe must be done with ov first (BA-6) */
+        (void)GetOverlappedResult(p, &ov, &t, TRUE);
+      }
     }
     bool go_on = true;
     if (connected) {
@@ -1135,8 +1226,25 @@ static int hold_run(time_t deadline) {
   char name[sizeof(hold_key->holder)];
   snprintf(name, sizeof(name), "%s", hold_key->holder);
   struct sockaddr_un sa;
+  /* One unlock at a time per key (review BA-3): the lock is held for the whole
+   * bind and, inherited by the holder child, for its life, so a second unlock
+   * can never unlink a live holder's socket. */
+  char lockpath[sizeof(name) + 8];
+  snprintf(lockpath, sizeof(lockpath), "%s.lock", name);
+  int lfd = open(lockpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+    hold_wipe();
+    die(1, "another unlock of this key is running (or its lock file is unusable)");
+  }
+  {
+    unsigned char tb2[32];
+    if (holder_call(name, 'T', NULL, 0, tb2, sizeof(tb2) - 1) > 0) {
+      hold_wipe();
+      die(1, "this key was unlocked by another run meanwhile");
+    }
+  }
   int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  (void)unlink(name); /* a stale socket: we checked that no holder answers */
+  (void)unlink(name); /* a stale socket: no live holder answers, and we hold the lock */
   mode_t old = umask(077);
   bool ok = ls >= 0 && sun_addr(&sa, name) && bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
             chmod(name, 0600) == 0 && listen(ls, 8) == 0;
@@ -1166,7 +1274,10 @@ static int hold_run(time_t deadline) {
     }
     return 0;
   }
+  /* mlock is not inherited across fork: lock the key again in the holder. */
+  if (hold_key) lock_mem(hold_key, sizeof(*hold_key));
   (void)setsid();
+  if (tty_fd >= 0) { close(tty_fd); tty_fd = -1; } /* no fd to the user's terminal (BA-12) */
   if (chdir("/") != 0) { /* keep going */ }
   int dn = open("/dev/null", O_RDWR);
   if (dn >= 0) {
@@ -1182,6 +1293,7 @@ static int hold_run(time_t deadline) {
   (void)sigaction(SIGINT, &sg, NULL);
   (void)sigaction(SIGTERM, &sg, NULL);
   (void)sigaction(SIGHUP, &sg, NULL);
+  (void)sigaction(SIGQUIT, &sg, NULL); /* the prompt's handler would _exit and leave the socket */
   signal(SIGPIPE, SIG_IGN);
   bool go_on = true;
   while (go_on && !hold_stop) {
@@ -1237,10 +1349,11 @@ static int cmd_unlock(const char *keyfile, const char *expire, const char *passf
   static userkey_t k;
   lock_mem(&k, sizeof(k));
   char line[IRCKEY_LINE_MAX + 2];
-  FILE *f = fopen(keyfile, "r");
+  FILE *f = fopen_unbuf(keyfile, "r");
   if (!f || !fgets(line, sizeof(line), f)) die(1, "cannot read the key file");
   fclose(f);
   if (!is_irckey(line)) {
+    OPENSSL_cleanse(line, sizeof(line)); /* a plain private key line (BA-5) */
     printf("%s has no passphrase: nothing to unlock (add one: keygen --passwd)\n", keyfile);
     return 0;
   }
@@ -1281,9 +1394,10 @@ static void usage(void) {
   fprintf(stderr,
           "usage: bot-auth auth <keyfile> <botnick> <yournick>\n"
           "       bot-auth open <keyfile> <botnick> <yournick> <ts:nonce> <~A2K reply> [--pin <pinfile>]\n"
-          "       bot-auth cmd  <keyfile> <botnick> <yournick> <botpubkey|@file> [--sealed <replykeyfile>]\n"
+          "       bot-auth cmd  <keyfile> <botnick> <yournick> <botpubkey|@file> --sealed <replykeyfile>\n"
           "                     (command on stdin)\n"
-          "       bot-auth reply <replykeyfile> <botnick> <yournick>   (~A2R lines on stdin)\n"
+          "       bot-auth reply <replykeyfile> <botnick> <yournick> [<replykeyfile>...]\n"
+          "                     (~A2R lines on stdin; up to 8 key files)\n"
           "       bot-auth fp   <pubkey|file>\n"
           "       bot-auth unlock <keyfile> [--expire <30m|1h|6h|1d|secs|never>] [--passphrase-file <f>]\n"
           "       bot-auth lock   <keyfile>\n"
@@ -1306,10 +1420,17 @@ int main(int argc, char **argv) {
     return cmd_open(argv[2], argv[3], argv[4], argv[5], argv[6], pin);
   }
   if (strcmp(sub, "cmd") == 0 && argc == 6)
-    return cmd_cmd(argv[2], argv[3], argv[4], argv[5], NULL);
+    die(1, "commands are sealed only: add --sealed <replykeyfile> (bots refuse the "
+           "plain-reply ~A2 since 2.5.7)");
   if (strcmp(sub, "cmd") == 0 && argc == 8 && strcmp(argv[6], "--sealed") == 0)
     return cmd_cmd(argv[2], argv[3], argv[4], argv[5], argv[7]);
-  if (strcmp(sub, "reply") == 0 && argc == 5) return cmd_reply(argv[2], argv[3], argv[4]);
+  if (strcmp(sub, "reply") == 0 && argc >= 5 && argc <= 4 + REPLY_KEYS_MAX) {
+    const char *files[REPLY_KEYS_MAX];
+    int nk = 0;
+    files[nk++] = argv[2];
+    for (int i = 5; i < argc; i++) files[nk++] = argv[i];
+    return cmd_reply(files, nk, argv[3], argv[4]);
+  }
   if (strcmp(sub, "fp") == 0 && argc == 3) return cmd_fp(argv[2]);
   if (strcmp(sub, "unlock") == 0 && argc >= 3) {
     const char *exp = NULL, *pf = NULL;

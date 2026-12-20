@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -222,6 +223,9 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define HUB_ROUND_BACKOFF_MAX 120
 #define HUB_ROUND_JITTER 10
 #define HUB_DROP_JITTER 3
+/* A link forgives the round backoff only after it stayed up this long (s);
+ * one that authenticates and drops sooner counts as a failed attempt. */
+#define LINK_STABLE_SECS 30
 /* A hub link not authenticated this long after its connect is dropped: an
  * endpoint that took the TCP connection and never finished the handshake
  * kept the bot on it for good (hub_client_connect waits while hub_fd is set). */
@@ -229,6 +233,18 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 /* A hub address that does not take the TCP connect in this long is given up
  * for the next; so is a hub that took it and sent no challenge (frozen). */
 #define HUB_DIAL_TIMEOUT 5
+/* 2.5.7 (HC-1): the bot's first frame is uuid(BOT_UUID_TEXT_LEN) ||
+ * nonce(BOT_AUTH_NONCE_LEN); the hub's challenge signature, the bot's answer
+ * and the session KDF all cover the nonce.  A 2.5.6 hub drops that frame: it
+ * is then dialed once with the bare 36-byte uuid (no pin holds a hub to the
+ * new frame; the legacy frame itself goes in 2.5.8, Robert 2026-12-15). */
+#define BOT_UUID_TEXT_LEN 36
+#define BOT_AUTH_NONCE_LEN 32
+#define BOT_AUTH_V2_FRAME_LEN (BOT_UUID_TEXT_LEN + BOT_AUTH_NONCE_LEN)
+/* 2.5.7 (HC-5): a hub link that has not both seen the hub's CMD_LINK_SEQ
+ * "offer" and the hub's "go" for ours this long after authentication is
+ * dropped (a stripped offer/go would leave it unsequenced). */
+#define LINK_SEQ_DEADLINE 15
 /* IRC server refusals (bans / throttles) -- see irc_note_refusal().  A server
  * that refuses the bot is skipped until its hold expires. */
 #define IRC_RECONNECT_MIN_INTERVAL 10 // Floor between any two IRC connect attempts
@@ -275,9 +291,12 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define MAX_NICK 10  // Max nick length 9 + NULL terminator = 10. Do not change
 /* Other people's nicks (roster, flood tracking): the server's NICKLEN, which
  * is 30 and more on today's networks, not this bot's own 9-character limit. */
-#define MAX_MEMBER_NICK 32
+#define MAX_MEMBER_NICK 40
 #define MAX_PASS 128 // Max password length.
 #define MAX_KEY 31   // Max length for a channel key
+/* A K| line (and its body): an escaped channel name is up to 3x its length (RCH-3). */
+#define CHAN_K_LINE_MAX (3 * MAX_CHAN + MAX_KEY + 48)
+#define MAX_LIVE_KEY 96  // The server's key as seen (KEYLEN is up to ~64 on some ircds)
 #define MAX_MASK_LEN 256    // Max usermask length
 #define MAX_TRUSTED_BOTS 200 // Max number of trusted bots
 
@@ -336,6 +355,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
     MAX_TRUSTED_BOTS    * CFG_BLINE_MAX       + \
     CFG_HM_LINE_MAX                           + \
     POOL_RECORDS_MAX                          + \
+    POOL_IU_LINES_MAX                         + \
     CFG_PAYLOAD_SLACK )
 /* Largest inbound hub frame = envelope(5) + payload + GCM tag, plus margin. */
 #define MAX_HUB_FRAME (MAX_CONFIG_PAYLOAD + 64)
@@ -366,8 +386,9 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
  * one only by bumping its -vN suffix everywhere. */
 #define A2A_LABEL "ircbot-A2A-v1"  /* ~A2A auth request (Ed25519 signature) */
 #define A2K_LABEL "ircbot-A2K-v1"  /* ~A2K lockbox: bot pubkey sealed to the user */
-#define A2_LABEL  "ircbot-A2-v1"   /* ~A2  sealed admin/oper command */
-#define A2S_LABEL "ircbot-A2S-v1"  /* ~A2S the same, asking for sealed replies */
+/* ~A2S sealed admin/oper command, replies sealed (~A2R).  The plain-reply
+ * ~A2 frame ("ircbot-A2-v1") is refused since 2.5.7 (review CM-8). */
+#define A2S_LABEL "ircbot-A2S-v1"
 #define A2R_LABEL "ircbot-A2R-v1"  /* ~A2R sealed reply to a ~A2S command */
 #define B2_LABEL  "ircbot-B2-v1"   /* ~B2  sealed bot-to-bot command */
 #define A2_TS_SKEW 30              /* +/- seconds accepted on ~A2A / ~A2 */
@@ -392,7 +413,7 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
 /* DCC CHAT (dcc.c).  Outbound only: the bot never listens.  The admin command
  * `dcc` answers with a passive offer, the admin's client opens a port from its
  * own DCC range and replies with it, and the bot connects out.  Every line on
- * the chat must still be a sealed ~A2 frame from the user who asked. */
+ * the chat must still be a sealed ~A2S frame from the user who asked. */
 #define DCC_MAX_SESSIONS 4        /* offered + connecting + open, all users */
 #define DCC_OFFER_TIMEOUT 120     /* s for the client to answer the offer */
 #define DCC_CONNECT_TIMEOUT 20    /* s for the outbound TCP connect */
@@ -601,6 +622,28 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
  * the link comes from).  Sent when CMD_NET_ID arrives.  Volatile on the hub: maxperhost
  * counts bots by it (irchub server order plan §12). */
 #define CMD_BOT_IRC_SRC    0xA4
+/* CMD_REKEY_ACK "ok|<pub_b64>" / "no|<pub_b64>" (hub -> bot, 2.5.7, review
+ * 2026-12-13 CM-4): the answer to a "pub" CMD_BOT_DELTA: "ok" when the key
+ * the hub now stores for us is that one, "no" otherwise.  Sent only on a link
+ * that came up with the 68-byte hello (a 2.5.7 bot). */
+#define CMD_REKEY_ACK      0xA6
+/* CMD_BOT_FLOOD "<kind>|<source>|<n>:<s>|<since>|<until>" (bot -> hub, 2.5.7,
+ * review BF-3): a bot-wide ignore added or extended -- kind cmd (source: the
+ * user record's name), msg / ctcp (source: the host), quiet (source "*");
+ * since/until unix seconds, until 0 = lifted.  "reset|*|0:0|0|0": the bot's
+ * table is empty now; sent first at every link-up, then each live ignore.
+ * Only on a link to a 2.5.7 hub (the v2 auth frame); an older hub still gets
+ * the "ignore" CMD_CHAN_EVENT of msg / ctcp / cmd ignores. */
+#define CMD_BOT_FLOOD      0xA7
+/* CMD_FLOOD_CLEAR "<source>" or "*" (hub -> bot, 2.5.7, BF-3): drop the
+ * ignores of that host or user name ("*": every ignore, and quiet mode ends);
+ * the bot answers with CMD_BOT_FLOOD lines, until 0 (or "reset" for "*"). */
+#define CMD_FLOOD_CLEAR    0xA8
+#define FLOOD_SRC_MAX      128 /* a CMD_BOT_FLOOD source (host or user name) */
+#define FLOOD_REPORT_WINDOW_SECS 60
+#define FLOOD_REPORT_MAX   (MAX_IGNORES + 16) /* per window; a link-up replay starts a fresh one, at most once per window (RBF-2) */
+#define REKEY_ACK_WAIT     30  /* s: no answer -> the link is dropped (CM-4) */
+#define REKEY_PUSH_MAX     2   /* pushes of one pending key before it is withdrawn */
 #define NETID_REFUSED_LOG  3600  /* s: "every hub refuses" warning interval */
 #define NETID_HEX_LEN      32
 #define NETID_BOT_RETRY    600
@@ -687,7 +730,7 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
  * After the ACK each side sends "offer"; seeing the other's, it answers "go",
  * and every frame it seals after its go carries 13 bytes of AAD: "LNK1" ||
  * direction (B bot->hub, H hub->bot) || 64-bit big-endian counter from 0,
- * not sent.  A 2.5.1 hub ignores the offer and the link stays as it was. */
+ * not sent. */
 #define CMD_LINK_SEQ 0x83
 #define HUB_LINK_AAD_LEN 13
 #define USER_CHAN_RID_MAX     32
@@ -736,7 +779,7 @@ typedef enum {
 #define UNBAN_JOB_TTL        30  // Give up on a ban list that never arrives
 #define UNBAN_MAX_REMOVALS    6  // Per job -- never blanket-clear a ban list
 
-extern volatile bool g_shutdown_flag;
+extern volatile sig_atomic_t g_shutdown_flag;
 
 // Enums
 typedef enum {
@@ -845,7 +888,6 @@ typedef struct {
   char   nick[MAX_MEMBER_NICK];
   char   mask[MAX_MASK_LEN];
   char   user[37];            /* person's uuid, "" for a bot */
-  bool   seen;
   time_t sent;
 } invite_check_t;
 
@@ -875,6 +917,10 @@ typedef struct {
    * auth_gen equals state->auth_gen (0 = never computed). */
   bool authorised;
   unsigned auth_gen;
+  /* CE-7: glob this member against the bans at the next ban sweep (joined,
+   * renamed, new hostmask); enf_retry = it matched and is still a kick
+   * candidate, so the mark is kept for the sweep after. */
+  bool enf_check, enf_retry;
 } roster_entry_t;
 
 typedef struct {
@@ -961,6 +1007,8 @@ typedef struct {
 typedef struct {
   char      key[IGNORE_KEY_MAX]; /* "" = free */
   long long since_ms, until_ms;
+  char      kind;                /* 'c' cmd, 'm' msg, 't' ctcp (CMD_BOT_FLOOD) */
+  int       n, s;                /* the limit it tripped */
 } ignore_ent_t;
 
 typedef struct {
@@ -974,6 +1022,9 @@ typedef struct {
   long long      last_ms;
   flood_window_t w;
   bool           notified;             /* the "slow down" notice went out */
+  long long      blocked_until_ms;     /* ignored here when the ignore table was full */
+  long long      blocked_since_ms;     /* BF-3: when that began */
+  int            limit_n, limit_s;     /* BF-3: the limit it tripped */
 } cmd_flood_t;
 
 /* One server-side ban in a channel's ban list (367 + MODE +b/-b). */
@@ -981,6 +1032,9 @@ typedef struct {
   char  *mask;                 /* heap, NUL-terminated */
   char   setter[MAX_MEMBER_NICK + 32]; /* setter as the server printed it, cut */
   time_t when;                 /* server's ts, 0 if unknown */
+  /* CE-7: glob this ban against the members at the next ban sweep (new);
+   * enf_retry = +protectops wants it off and it is still there. */
+  bool   enf_check, enf_retry;
 } live_ban_t;
 
 /* One B| record (a network ban).  chan "*" = every managed channel. */
@@ -1120,6 +1174,9 @@ typedef struct {
 #define MAX_BAN_TRACK      (CFG_MAX_BANS + MAX_GLOBAL_BANS * CFG_MAX_CHANNELS)
 #define ENF_RESWEEP_MS     2000    /* a dirty channel is swept at most this often */
 #define ENF_KICKS_PER_SWEEP 4      /* kicks queued per channel per ban sweep */
+/* CE-7: ban sweeps glob only marked members / bans; a full pass (every ban x
+ * member) runs at least this often as a backstop. */
+#define ENF_FULL_SECS      300
 #define MAX_OFFENCES       64
 #define ENF_RECENT         32
 #define ENF_CYCLE_MIN_SECS 600     /* +cycle: at most one part/rejoin per this */
@@ -1211,7 +1268,7 @@ struct chan_t {
   /* Live state (never persisted, §5.4): modes from 324 + MODE, the ban list
    * from 367 + MODE.  live_flags has a bit per mode letter (chan_live_bit). */
   uint64_t live_flags;
-  char   live_key[MAX_KEY];
+  char   live_key[MAX_LIVE_KEY]; /* the key the server holds; larger than our own MAX_KEY so a hostile long one is reverted exactly (CL-1) */
   long   live_limit;           /* 0 = none */
   bool   live_known;           /* a 324 (or our own MODE echo) was seen */
   time_t live_created;         /* 329 */
@@ -1236,6 +1293,11 @@ struct chan_t {
   bool   enf_ops_check;        /* gained ops / settings changed: +bitch sweep */
   bool   ban_cap_warned;       /* -dynamicbans overflow warning logged */
   long long enf_last_sweep_ms; /* monotonic */
+  /* CE-7: the next ban sweep globs every ban x member (backstop, own +o,
+   * 315, 368, settings / auth change, an authorised member leaving) */
+  bool   enf_all;
+  long long enf_full_ms;       /* last backstop, monotonic */
+  unsigned enf_auth_gen;       /* auth_gen the last ban sweep saw */
   time_t enf_last_limit, enf_last_cycle;
   chan_t *next;
 };
@@ -1306,7 +1368,16 @@ typedef struct {
    * prints.  The handshake uses ed_pub alone. */
   unsigned char pub64[HUB_KEY_RAW_LEN];
   bool pub64_set;
+  /* Volatile, never written: HUB_AUTHMODE_* of the next dial, and whether the
+   * fallback to the legacy frame was logged for this hub. */
+  unsigned char auth_mode;
+  bool fallback_logged;
 } hub_entry_t;
+
+/* hub_entry_t.auth_mode (volatile, per hub): the v2 frame; the legacy frame
+ * for one attempt (the hub dropped the v2 frame); the legacy frame until the
+ * process restarts (a legacy link worked) or the hub is pinned. */
+enum { HUB_AUTHMODE_V2 = 0, HUB_AUTHMODE_LEGACY_TRY = 1, HUB_AUTHMODE_LEGACY = 2 };
 
 typedef enum {
   DCC_FREE = 0,    /* slot unused */
@@ -1329,6 +1400,11 @@ typedef struct {
   char nick[A2_NICK_MAX];
   char botnick[MAX_NICK];        /* our nick when the chat was offered */
   char user_host[MAX_MASK_LEN];
+  /* CM-2: the owner's IRC nick now.  `nick` stays the offer-time ~A2 context;
+   * cur_nick follows the owner's NICK (same user@host) and goes unknown on a
+   * QUIT or a NICK we cannot follow: op/invite from the chat are refused then. */
+  char cur_nick[A2_NICK_MAX];
+  bool cur_known;
   char uuid[37];
   char name[64];                 /* the user record's name, for logs */
   char peer[64];                 /* "addr port", for logs and replies */
@@ -1446,6 +1522,17 @@ struct bot_state {
   const char *jump_why;         /* "jump" / "move": who set jump_slot1        */
   pool_order_t pool_order;      /* the hubs' R| server order, cached in .cnf */
   bool pool_order_known;        /* pool_order holds one                    */
+  /* 2.5.7 HP-1: the hub's U| (volatile, never in the .cnf): why an empty
+   * order is empty -- unplaced (no server under maxperhost) or placed and
+   * waiting for a seat.  Unknown from a 2.5.6 hub. */
+  bool pool_unplaced;
+  bool pool_unplaced_known;
+  /* 2.5.7 PL-2: the hub's I| (volatile, never in the .cnf): the addresses
+   * the hub knows for this bot outside IRC, which a link proof's "seen"
+   * host must be one of.  Kept from the last hub link that sent one. */
+  pool_addr_t hub_addr;
+  bool hub_addr_known;
+  bool hub_addr_legacy_noted;   /* "no hub address yet" logged once        */
   time_t pool_dial_at;          /* jittered dial time, 0 = not drawn yet    */
   bool irc_attempt_ok;          /* the current/last attempt reached 001     */
   time_t net_check_deadline;
@@ -1455,6 +1542,7 @@ struct bot_state {
   char actual_server_name[256];
   /* the link proof: net_check 3 = proving (pool.c) */
   char   netproof_nonce[NETPROOF_NONCE_HEX + 1]; /* ours while proving */
+  bool   netproof_ison_done; /* this proof's 303 acted on (RPL-1) */
   time_t netproof_deadline;
   struct {
     char   nonce[NETPROOF_NONCE_HEX + 1];
@@ -1503,7 +1591,6 @@ struct bot_state {
   char overlong_nick[MAX_MEMBER_NICK];
   time_t overlong_since;
   bool pong_pending;
-  bool nick_change_pending;
   bool default_server_ignored;
   bool is_ssl;
   /* Review 9: the IRC server's certificate checked against the CA store and
@@ -1552,7 +1639,6 @@ struct bot_state {
   /* admins / opers / match waiting on a CMD_ACTIVITY_REPLY (commands.c). */
   activity_query_t activity_queries[MAX_ACTIVITY_QUERIES];
   roster_entry_t channel_roster[MAX_ROSTER_SIZE];
-  char who_request_channel[MAX_CHAN];
   nonce_entry_t recent_nonces[NONCE_CACHE_SIZE];
   int nonce_idx;
   nonce_entry_t admin_nonces[MAX_SEEN_HASHES];
@@ -1595,6 +1681,18 @@ struct bot_state {
   char bot_uuid[64];
   char hub_key[MAX_HUB_KEY_SIZE];    // 88-char base64 — used for config serialization only
   unsigned char hub_key_raw[HUB_KEY_RAW_LEN]; // decoded key; mlock'd and cleansed on exit
+  /* 2.5.7 (review 2026-12-13 CM-4): a rekey on a 2.5.7 hub link is pending
+   * until the hub's CMD_REKEY_ACK names its public half: kn|<b64> in the
+   * config (encrypted like k|), never used except for the one login try
+   * after a hub refused the current key (rekey_use_pending). */
+  char hub_key_pending[MAX_HUB_KEY_SIZE];
+  unsigned char hub_key_pending_raw[HUB_KEY_RAW_LEN];
+  char rekey_pub[MAX_HUB_KEY_SIZE];  /* its public half, base64 (the ack names it) */
+  time_t rekey_sent_at;              /* volatile: a push awaiting the ack (0 = none) */
+  int rekey_pushes;                  /* volatile: pushes of this pending key */
+  bool rekey_use_pending;            /* volatile: the next login signs with it */
+  bool rekey_pending_tried;          /* volatile: a hub refused it once already */
+  char rekey_nick[MAX_NICK];         /* volatile: the admin told the outcome */
   /* Public half of the identity key (ed_pub || x_pub), derived from hub_key_raw
    * by bot_self_pub_refresh() on load/wizard/rekey.  ~A2 and ~B2 need x_pub for
    * their KDF; status/-setup display it. */
@@ -1680,6 +1778,11 @@ struct bot_state {
   char   upgrade_target[64];
   char   upgrade_variant[8];
   time_t upgrade_prepared;
+  /* 2.5.7 (review UT-4): the COMMIT of this id came with no staged build, so
+   * the stage child is getting one ready; hub_client_stage_tick commits once
+   * it is staged, or answers the hub when it fails.  The event loop never
+   * downloads or tests a build itself. */
+  char   upgrade_commit_wait[64];
   /* The run whose build this process IS: read from UPGRADE_MARKER_FILE when
    * the upgraded binary first reports in.  An ABORT rolls back to <exe>.prev
    * only for this run — .prev otherwise holds the build from before some
@@ -1710,8 +1813,7 @@ struct bot_state {
   auto_ban_t auto_bans[AUTO_BAN_TRACK];
   ban_track_t *ban_track;      /* heap, ban_track_count of ban_track_cap */
   int    ban_track_count, ban_track_cap;
-  unsigned auth_gen;           /* bumped when cfg_gen or the auth records change */
-  unsigned auth_seen_cfg_gen;
+  unsigned auth_gen;           /* bumped when the auth records change */
   uint64_t auth_fp;            /* fingerprint of trusted bots / users / masks */
   long long auth_fp_ms;        /* monotonic time of the last fingerprint */
   offence_t offences[MAX_OFFENCES];
@@ -1722,6 +1824,13 @@ struct bot_state {
   ignore_ent_t ignores[MAX_IGNORES];
   long long    quiet_until_ms;    /* 0 / past = not quiet */
   bool         quiet_logged;      /* the episode's one log line went out */
+  long long    quiet_since_ms;    /* when this quiet episode began (BF-3) */
+  /* BF-3: the hub link came up with the v2 frame (a 2.5.7 hub: it reads
+   * CMD_BOT_FLOOD); CMD_BOT_FLOOD frames sent in the current window. */
+  bool         hub_link_v2;
+  time_t       flood_rep_window;
+  int          flood_rep_count;
+  time_t       flood_replay_at; /* RBF-2: when a link-up replay last reset the budget */
   host_flood_t host_flood[MAX_HOST_TRACK];
   cmd_flood_t  cmd_flood[MAX_USER_RECORDS];
 };
@@ -1777,6 +1886,8 @@ bool auth_mask_overlaps_authorised(const bot_state_t *state, const char *mask,
 bool config_parse_user_line(const char *data, user_line_t *out);
 int config_format_user_line(const user_record_t *u, char *buf, size_t len);
 bool config_parse_bot_line(const char *data, trusted_bot_t *out);
+/* Strict non-negative replication stamp parser (digits only, <= 18 digits). */
+bool stamp_parse(const char *s, size_t len, long long *out);
 int config_format_bot_line(const trusted_bot_t *tb, char *buf, size_t len);
 void setup_signals(void);
 void daemonize(void);
@@ -1789,7 +1900,8 @@ void config_read(bot_state_t *state, const char *filename);
 const char *config_refusal(void);
 bool config_load(bot_state_t *state, const char *password,
                  const char *filename);
-void config_write(bot_state_t *state, const char *password);
+/* true when the file was written (a retired bot writes nothing: false) */
+bool config_write(bot_state_t *state, const char *password);
 unsigned long config_saves(void);
 void config_write_local(const bot_state_t *state, const char *password);
 void config_key_forget(void);
@@ -1828,19 +1940,13 @@ void isupport_reset(bot_state_t *state);
 void isupport_parse(bot_state_t *state, char *params);
 /* Does MODE letter `m` take an argument when set (adding) / cleared? */
 bool isupport_mode_has_arg(const bot_state_t *state, char m, bool adding);
-bool isupport_is_prefix_mode(const bot_state_t *state, char m);
 int  isupport_ban_cap(const bot_state_t *state);   /* min(MAXLIST, 200) */
 int  isupport_nicklen(const bot_state_t *state);   /* NICKLEN, <= MAX_MEMBER_NICK-1 */
-uint64_t chan_live_bit(char letter);               /* 0 if not a letter */
 bool chan_live_has(const chan_t *c, char letter);
 /* Apply "<modes> [args...]" (a 324 or a MODE) to c's live state; args is
  * modified.  from_324 resets the live modes first. */
 void chanlive_apply(bot_state_t *state, chan_t *c, const char *modes,
                     char *args, bool from_324);
-void chanlive_ban_add(bot_state_t *state, chan_t *c, const char *mask,
-                      const char *setter, time_t when);
-void chanlive_ban_del(chan_t *c, const char *mask);
-void chanlive_ban_list_end(chan_t *c);
 /* 324 / 329 / 367 / 368 numerics: params after the command word. */
 void chanlive_numeric(bot_state_t *state, const char *command, char *params);
 void chanlive_topic(bot_state_t *state, const char *chan, const char *setter,
@@ -1863,7 +1969,6 @@ bool chan_member_authorised(const bot_state_t *state, const chan_t *c,
                             const char *nick, bool *found);
 
 /* ---- chancfg.c: C| / D| / B| records and effective settings ---- */
-bool chancfg_parse_settings(const char *s, bool net, chan_settings_t *out);
 /* Each takes the line body after "X|" and applies it under LWW.  True when
  * the stored record changed. */
 bool chancfg_apply_c_line(bot_state_t *state, const char *data);
@@ -1947,11 +2052,9 @@ void chanenf_tick(bot_state_t *state);
  * in channel c, or -1 when it takes no part (not opped, not in the deal). */
 int  chanenf_deal_rank(bot_state_t *state, const chan_t *c, int job);
 /* Pure helpers (also what bot commands / the console path will use). */
-bool chanenf_ban_mask(int type, const char *nuh, char *out, size_t out_size);
+bool chanenf_ban_mask(int type, const char *nuh, char *out, size_t out_size); /* + test_39 probe */
 bool chanenf_ban_allowed(bot_state_t *state, const chan_t *c, const char *mask,
                          char *who, size_t who_size);
-bool chanenf_auto_ban_mask(bot_state_t *state, const chan_t *c, const char *nuh,
-                           char *out, size_t out_size);
 /* Hooks for the flood / ladder lane.  Each queues a job in the channel
  * election (executed at once by the job holder, after backup delay by the
  * others, re-checked first).  true = queued/ran, false = not eligible. */
@@ -1994,7 +2097,8 @@ void chanflood_event(bot_state_t *state, const char *chan, const char *nuh,
 bool chanflood_count_at(bot_state_t *state, chan_t *c, const char *nuh,
                         flood_kind_t kind, bool victim_auth, long long now_ms,
                         bool *auth_victim_out);
-long long flood_now_ms(void);
+long long flood_now_ms(void); /* monotonic ms; time()-based on clock failure */
+int chan_roster_index(const chan_t *c, const char *nick); /* chanlive.c; -1 = absent */
 /* PRIVMSG / NOTICE to a channel: counts as chan, or ctcp for a non-ACTION CTCP. */
 void chanflood_on_text(bot_state_t *state, const char *chan, const char *nick,
                        const char *user, const char *host, const char *msg);
@@ -2021,8 +2125,18 @@ int  botflood_ctcp_at(bot_state_t *state, const char *nuh, bool authorised,
                       long long now_ms);
 int  botflood_cmd_at(bot_state_t *state, const user_record_t *who,
                      long long now_ms, bool *notice);
+/* BF-3: at link-up, "reset" then every live ignore and quiet mode to the hub. */
+void botflood_report_all(bot_state_t *state);
+/* BF-3, CMD_FLOOD_CLEAR: drop the ignores of a host or user name, "*" all. */
+void botflood_clear(bot_state_t *state, const char *source);
+/* BF-3: one CMD_BOT_FLOOD line (monotonic ms times; until 0 = lifted).  False
+ * when not sent: no 2.5.7 hub link, a bad source, or over FLOOD_REPORT_MAX. */
+bool hub_client_flood_report(bot_state_t *state, const char *kind, const char *source,
+                             int n, int s, long long since_ms, long long until_ms);
 
 /* ---- chancmd.c: bot commands for hubless networks (modes.md §5.2) ---- */
+bool chancmd_key_ok(const char *k);
+bool chan_key_valid(const char *k); /* chancmd_key_ok, or "" (CG-2) */
 void chancmd_chanmode(bot_state_t *state, const char *nick,
                       const user_record_t *who, char *args);
 void chancmd_chanset(bot_state_t *state, const char *nick,
@@ -2059,7 +2173,6 @@ void sendq_hold(bot_state_t *state);             /* queue only, so MODEs pack */
 void sendq_release(bot_state_t *state);          /* undo one hold; drain at 0 */
 /* True when lines wait AND credit allows one now (select write-set hint). */
 bool sendq_ready(bot_state_t *state);
-int  sendq_lane_of(const char *line);            /* SENDQ_LANE_* for a line */
 
 void irc_handle_read(bot_state_t *state);
 void irc_check_status(bot_state_t *state);
@@ -2076,12 +2189,15 @@ void parser_handle_line(bot_state_t *state, char *line);
 void commands_handle_private_message(bot_state_t *state, const char *nick,
                                      const char *user, const char *host,
                                      const char *dest, char *message);
-/* One line from an open DCC chat.  Only a sealed ~A2 frame from the admin who
+/* One line from an open DCC chat.  Only a sealed ~A2S frame from the admin who
  * opened the chat is run; false means the chat must be closed. */
 bool commands_handle_dcc_line(bot_state_t *state, dcc_session_t *s,
                               char *line);
 /* DCC CHAT (dcc.c) */
 void dcc_init(bot_state_t *state);
+void dcc_note_nick(bot_state_t *state, const char *old_nick, const char *new_nick,
+                   const char *user_host);
+void dcc_note_quit(bot_state_t *state, const char *nick);
 void dcc_offer(bot_state_t *state, const char *nick, const char *user_host,
                const user_record_t *who);
 /* A "DCC ..." CTCP to us: completes this bot's own pending offer, if it is
@@ -2111,11 +2227,19 @@ void updater_check_for_updates(bot_state_t *state, const char *nick);
 int updater_check_cli(const char *variant);
 void updater_perform_upgrade(bot_state_t *state, const char *nick,
                              const char *version);
+/* Fragments of the updater errors that mean a bad RELEASE (not this bot's own
+ * refusal).  The updater builds its messages from these and
+ * hub_client_handle_upgrade_commit() classifies on them, so a rewording cannot
+ * silently turn an integrity failure into a skip (review 2026-12-13 HC-13). */
+#define UPD_MARK_SHA "SHA-256 mismatch"
+#define UPD_MARK_SIG "signature INVALID"
+#define UPD_MARK_PRODUCT "is not a ircbot release"
+#define UPD_MARK_URL "untrusted artifact URL"
 /* Hub-driven upgrade (CMD_UPGRADE_COMMIT).  Returns false with *err set and
  * nothing touched; on success it does not return -- the process is replaced
  * and reports the outcome after the restart. */
 bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
-                        const char *target_ver, const char *variant,
+                        const char *target_ver, const char *variant, bool need_stage,
                         const char **err);
 /* CMD_UPGRADE_ABORT: restore <exe>.prev / <config>.prev and restart onto
  * them.  Returns false when there is nothing retained to go back to. */
@@ -2129,6 +2253,8 @@ int updater_cron_drop(const char *exe);
 bool updater_install_in_progress(void);
 void updater_stage_start(const char *exe, const char *id, const char *ver, const char *variant);
 void updater_stage_clear(void);
+int updater_stage_state(const char *id, const char *ver, char *code, size_t code_size, char *note,
+                        size_t note_size);
 void updater_stage_boot_clean(void);
 bool updater_tidy_tick(const bot_state_t *state, const char *exe);
 void updater_stage_unsaid(void);
@@ -2329,6 +2455,12 @@ bool bot_key_decode(bot_state_t *state, unsigned char ed_priv[32],
                     unsigned char x_priv[32]);
 /* Recompute self_pub from the identity key; false if there is no usable key. */
 bool bot_self_pub_refresh(bot_state_t *state);
+/* 2.5.7 rekey confirmation (review 2026-12-13 CM-4), hub_client.c */
+enum { REKEY_SENT, REKEY_BUSY, REKEY_FAILED, REKEY_NOSAVE, REKEY_NOPUSH };
+bool hub_client_rekey_pub_set(bot_state_t *state);
+void hub_client_rekey_clear(bot_state_t *state);
+bool hub_client_link_takes_rekey_ack(const bot_state_t *state);
+int  hub_client_rekey_start(bot_state_t *state, const char *nick);
 /* Strict "<ts>:<nonce16hex>:<command>" parser shared by ~A2 and ~B2. */
 bool envelope_parse(char *pt, time_t *ts, uint64_t *nonce, char **cmd);
 /* Hub-relayed CMD_BOT_MSG: "<sender_uuid>|~B2 <b64>". */
@@ -2338,11 +2470,18 @@ void bot_comms_process_payload(bot_state_t *state, const char *payload);
 bool bot_comms_handle_privmsg(bot_state_t *state, const char *nick,
                               const char *user_host, const char *message);
 void bot_set_startup_pass(bot_state_t *s, const char *pass);
-void config_write_with_state_pass(bot_state_t *s);
+bool config_write_with_state_pass(bot_state_t *s);
 
 /* ---- Server pool (pool.c, 2.5.4) ---- */
 /* Store one N| or S| line's data ("<value>|<ts>"); false if malformed. */
 bool pool_ingest_line(bot_state_t *state, char tag, const char *data);
+/* I| / U| (2.5.7 PL-2, HP-1) from the hub's config: kept in memory only
+ * (hub_addr / pool_unplaced), never saved; false if malformed. */
+bool pool_ingest_volatile(bot_state_t *state, char tag, const char *data);
+/* Why an empty R| order is empty, for the [POOL] log (U|, else legacy). */
+const char *pool_order_empty_why(const bot_state_t *state);
+/* An I| as log text: "<ip> (<name>), IRC source <src|none> (<name>)". */
+void pool_addr_text(const pool_addr_t *a, char *out, size_t cap);
 /* The hub's config carried N|/S| lines: drop the cached pool first. */
 void pool_clear(bot_state_t *state);
 /* The pool as .cnf lines (N|, then S|); -1 if it did not fit. */
@@ -2357,6 +2496,7 @@ void pool_after_hub_config(bot_state_t *state);
 void pool_go_hubless(bot_state_t *state);
 /* Local list edits (standalone) and pool pushes (hub-managed).  On failure
  * `err` holds the reason for the admin. */
+bool pool_local_same(const char *a, const char *b);
 bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t errcap);
 bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap);
 /* The pool entry a dial slot came from, or NULL. */
@@ -2412,7 +2552,8 @@ void config_write_local_with_state_pass(bot_state_t *s);
  * never replicate (a removed admin staying active elsewhere). */
 static inline time_t lww_next_ts(time_t prev) {
   time_t now = time(NULL);
-  return now > prev ? now : prev < LLONG_MAX ? prev + 1 : prev;
+  const time_t tmax = (time_t)(((uintmax_t)1 << (sizeof(time_t) * 8 - 1)) - 1);
+  return now > prev ? now : prev < tmax ? prev + 1 : prev;
 }
 
 /* LWW acceptance for a replicated add/del record: a strictly newer stamp wins,
@@ -2427,11 +2568,24 @@ static inline bool lww_accepts(time_t in_ts, bool in_active, time_t cur_ts,
   return in_ts > cur_ts || (in_ts == cur_ts && cur_active && !in_active);
 }
 
-/* LWW acceptance for the network opt flags pushed by the hub.  Newer stamp
- * wins; on a tie the byte-wise greater flag string wins (a set beats a clear).
- * ">=" used to let whichever push arrived last win, so bots on different hubs
- * settled on different flags for the same stamp.  Mirrors irchub hub.h
- * hub_opt_accepts. */
+/* lww_accepts for a c| channel record, with the hub's tie rule (irchub hub.h
+ * hub_lww_accepts_val): on an exact tie with the same activity the byte-wise
+ * greater value wins, so two hubs/admins that wrote different keys in the same
+ * second leave every node on one.  The hub compares "<chan>|<key>|<op>" (the
+ * modes field a bot pushes in a c| line is left out of the tie); the
+ * channel part is the same spelling on both sides (the first writer's), so
+ * "<key>|<op>" orders identically.  The bot's m| lines are per-user records
+ * (uuid keyed), not the hub's legacy global m|/o| strings: no analogue. */
+static inline bool lww_accepts_ckey(time_t in_ts, bool in_active, const char *in_key,
+                                    time_t cur_ts, bool cur_active, const char *cur_key) {
+  if (lww_accepts(in_ts, in_active, cur_ts, cur_active)) return true;
+  if (in_ts != cur_ts || in_active != cur_active) return false;
+  char a[MAX_KEY + 8], c[MAX_KEY + 8];
+  snprintf(a, sizeof(a), "%s|%s", in_key, in_active ? "add" : "del");
+  snprintf(c, sizeof(c), "%s|%s", cur_key, cur_active ? "add" : "del");
+  return strcmp(a, c) > 0;
+}
+
 /* 32 lower-case hex: a network id (2.5.5). */
 static inline bool netid_valid(const char *hex) {
   if (!hex || strlen(hex) != NETID_HEX_LEN) return false;
@@ -2440,6 +2594,25 @@ static inline bool netid_valid(const char *hex) {
   return true;
 }
 
+/* lww_accepts for a C| / B| record (TIE-CB), with the hub's tie rule
+ * (irchub hub_storage.c rec_accepts): on an exact tie with the same activity
+ * the byte-wise greater value string wins.  The hub compares the whole stored
+ * value ("<chan>|<modes>|<settings>|<op>" for C, "<chan>|<mask>|<expires>|
+ * <flags>|<setter>|<reason>|<op>" for B) with the identity part (channel; for
+ * B channel and mask) in the stored spelling on both sides, so comparing
+ * what follows the identity orders identically.  The tails are built in the
+ * wire's escaped form. */
+static inline bool lww_accepts_tail(time_t in_ts, bool in_active, const char *in_tail,
+                                    time_t cur_ts, bool cur_active, const char *cur_tail) {
+  if (lww_accepts(in_ts, in_active, cur_ts, cur_active)) return true;
+  return in_ts == cur_ts && in_active == cur_active && strcmp(in_tail, cur_tail) > 0;
+}
+
+/* LWW acceptance for the network opt flags pushed by the hub.  Newer stamp
+ * wins; on a tie the byte-wise greater flag string wins (a set beats a clear).
+ * ">=" used to let whichever push arrived last win, so bots on different hubs
+ * settled on different flags for the same stamp.  Mirrors irchub hub.h
+ * hub_opt_accepts. */
 static inline bool opt_accepts(time_t in_ts, const char *in_flags,
                                time_t cur_ts, const char *cur_flags) {
   return in_ts > cur_ts ||
@@ -2501,11 +2674,8 @@ static inline void debug_hex_dump(const char *label, const unsigned char *data,
 #endif
 /* access.c — admin flags (uf|) and oper channel bindings (uc|), irchub
  * docs/plans/2026-10-16_user_flags_plan.md */
-bool access_flags_canon(const char *in, char *out, size_t cap);
 bool access_flags_edit(const char *cur, const char *spec, char *out, size_t cap);
-bool access_flags_accepts(time_t in_ts, const char *in, time_t cur_ts, const char *cur);
 bool access_chan_name_ok(const char *chan);
-uflag_record_t *access_uflag_find(bot_state_t *state, const char *uuid);
 uchan_record_t *access_uchan_find(bot_state_t *state, const char *uuid, const char *chan);
 bool access_uflag_put(bot_state_t *state, const char *uuid, const char *flags, time_t ts);
 bool access_uchan_put(bot_state_t *state, const char *uuid, const char *chan, bool active,
@@ -2516,7 +2686,7 @@ bool access_user_chan_ok(const bot_state_t *state, const char *uuid, const char 
 int access_user_chan_count(const bot_state_t *state, const char *uuid, bool *global);
 int access_format_uflag(const uflag_record_t *r, char *buf, size_t cap);
 int access_format_uchan(const uchan_record_t *r, char *buf, size_t cap);
-bool access_ingest(bot_state_t *state, char kind, const char *body, bool need_user,
+bool access_ingest(bot_state_t *state, char kind, const char *body,
                    bool *changed);
 int access_migrate(bot_state_t *state);
 void access_prune(bot_state_t *state);

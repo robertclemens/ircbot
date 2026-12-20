@@ -4,10 +4,11 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-volatile bool g_shutdown_flag = false;
+volatile sig_atomic_t g_shutdown_flag = 0;
 
 /* Whatever was installed for each fatal signal before we get here - e.g. a
  * sanitizer runtime (ASan/UBSan installs its own SIGSEGV/SIGABRT handler as
@@ -19,7 +20,7 @@ static struct sigaction g_prev_segv, g_prev_abrt, g_prev_fpe, g_prev_bus,
 
 void handle_signal(int signum) {
   (void)signum;
-  g_shutdown_flag = true;
+  g_shutdown_flag = 1;
 }
 
 static struct sigaction *prev_action_for(int signum) {
@@ -44,12 +45,22 @@ static struct sigaction *prev_action_for(int signum) {
  * still produces its normal core-dump/exit behavior if nothing else claims
  * the signal. */
 static void handle_fatal_signal(int signum, siginfo_t *info, void *ucontext) {
-  char msg[64];
+  char msg[96];
   int i = 0;
-  const char prefix[] = "[FATAL] Caught signal ";
+  /* time() is async-signal-safe; raw epoch seconds, no localtime here. */
+  const char prefix[] = "[FATAL] t=";
   for (const char *c = prefix; *c; c++) msg[i++] = *c;
-  char digits[8];
+  char digits[24];
   int d = 0;
+  long long tv = (long long)time(NULL);
+  if (tv <= 0) digits[d++] = '0';
+  while (tv > 0) {
+    digits[d++] = (char)('0' + (tv % 10));
+    tv /= 10;
+  }
+  while (d > 0) msg[i++] = digits[--d];
+  const char mid[] = " Caught signal ";
+  for (const char *c = mid; *c; c++) msg[i++] = *c;
   int n = signum;
   if (n == 0) digits[d++] = '0';
   while (n > 0) {
@@ -96,6 +107,9 @@ void setup_signals(void) {
   sigaction(SIGTERM, &sa, NULL);
   sa.sa_handler = SIG_IGN;
   sigaction(SIGPIPE, &sa, NULL);
+  /* HM-6: a stray SIGHUP (a closed terminal, a tool that HUPs daemons) no
+   * longer kills the bot without its orderly stop; nothing to reload */
+  sigaction(SIGHUP, &sa, NULL);
 
   struct sigaction fsa;
   memset(&fsa, 0, sizeof(fsa));

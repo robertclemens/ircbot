@@ -25,7 +25,8 @@
 
 long long flood_now_ms(void) {
   struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return (long long)time(NULL) * 1000;
   return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
@@ -66,20 +67,6 @@ static bool src_nick(const char *nuh, char *out, size_t out_size) {
   return true;
 }
 
-static const roster_entry_t *roster_by_nick(const chan_t *c, const char *nick) {
-  for (int i = 0; i < c->roster_count; i++)
-    if (irc_casecmp(c->roster[i].nick, nick) == 0)
-      return &c->roster[i];
-  return NULL;
-}
-
-/* A bot was just added to (or updated in) the trusted list: its joins seen
- * before the hub told us who it is were counted as a stranger's.  Forget the
- * join windows of its host in every channel, so a newly linked bot's own
- * autojoin never trips join flood against the next stranger from that host
- * (every bot of one host joining at once), and lift any automatic ban this
- * bot already placed on it (a join flood's own grace, JOIN_FLOOD_GRACE_MS,
- * normally drops the kick+ban before it is sent). */
 /* "nick!user" of nick!user@host into out; false without '!' and '@'. */
 static bool src_nu(const char *nuh, char *out, size_t out_size) {
   const char *bang = strchr(nuh, '!'), *at = bang ? strchr(bang, '@') : NULL;
@@ -163,7 +150,8 @@ bool chanflood_count_at(bot_state_t *state, chan_t *c, const char *nuh,
   bool text_kind = kind == FL_CHAN || kind == FL_CTCP || kind == FL_JOIN ||
                    kind == FL_NICK;
   if (text_kind && chancfg_get(state, c, CS_DONTKICKOPS)) {
-    const roster_entry_t *e = roster_by_nick(c, nick);
+    int ri = chan_roster_index(c, nick);
+    const roster_entry_t *e = ri < 0 ? NULL : &c->roster[ri];
     if (e && e->is_op)
       return false;
   }
@@ -192,14 +180,18 @@ bool chanflood_count_at(bot_state_t *state, chan_t *c, const char *nuh,
     usnprintf(slot->host, sizeof(slot->host), "%s", host);
   }
   slot->last_ms = now_ms;
+  /* the window restarts on this event: what it had gathered goes with it --
+   * the join contributors, and the authorised-victim bit (CF-1: an old kick
+   * of a bot must not colour a later, unrelated trip) */
+  {
+    const flood_window_t *w = &slot->w[kind];
+    if (w->count <= 0 || now_ms - w->start_ms >= (long long)s * 1000) {
+      slot->victim_auth &= (uint8_t)~(1u << kind);
+      if (kind == FL_JOIN) memset(slot->jc, 0, sizeof(slot->jc));
+    }
+  }
   if (victim_auth)
     slot->victim_auth |= (uint8_t)(1u << kind);
-  if (kind == FL_JOIN) {
-    /* the window restarts on this event: its contributors go with it */
-    const flood_window_t *w = &slot->w[FL_JOIN];
-    if (w->count <= 0 || now_ms - w->start_ms >= (long long)s * 1000)
-      memset(slot->jc, 0, sizeof(slot->jc));
-  }
   if (!flood_window_hit(&slot->w[kind], n, s, now_ms)) {
     if (kind == FL_JOIN)
       join_contrib(slot, nuh);
