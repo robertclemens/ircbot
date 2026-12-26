@@ -110,11 +110,16 @@ static bool channel_handle_mode_change(bot_state_t *state, const char *channel,
         /* the mode job puts the stored key back; learn nothing */
       } else if (adding && current_arg) {
         size_t klen = strlen(current_arg);
-        if (klen >= MAX_KEY) klen = MAX_KEY - 1;
-        memcpy(seen_key, current_arg, klen);
-        seen_key[klen] = '\0';
-        seen_modes |= M_K;
-        touched = true;
+        if (klen >= MAX_KEY) {
+          /* a cut key is no key: never stored, saved or handed to other bots (BB-2) */
+          log_message(L_INFO, state, "[MODE] The key of %s is %zu bytes, more than this bot "
+                      "keeps (%d); not learned\n", channel, klen, MAX_KEY - 1);
+        } else {
+          memcpy(seen_key, current_arg, klen);
+          seen_key[klen] = '\0';
+          seen_modes |= M_K;
+          touched = true;
+        }
       } else if (!adding) {
         /* -k clears the key regardless of arg */
         seen_key[0] = '\0';
@@ -330,7 +335,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
      * channel instead, which is not ours to handle here. */
     strtok_r(params, " ", &saveptr_irc);
     char *refused = strtok_r(NULL, " ", &saveptr_irc);
-    if (!refused || (*refused != '#' && *refused != '&')) {
+    if (!isupport_is_channel(state, refused)) {
       /* 432 is final for that nick on this server: stop re-sending it every
        * NICK_RETRY_TIME (the server keeps our current nick) until the target
        * changes or the bot reconnects. */
@@ -505,7 +510,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     char *modes = strtok_r(NULL, " ", &saveptr_irc);
     char *args = strtok_r(NULL, "", &saveptr_irc);
 
-    if (target && modes && (target[0] == '#' || target[0] == '&')) {
+    if (modes && isupport_is_channel(state, target)) {
       /* channel_handle_mode_change tokenises args in place; the enforcement
        * pass gets its own copy.  An oversized one is skipped (fail closed). */
       char enf_args[1024];
@@ -617,7 +622,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     if (!chan_name)
       return;
     /* end of `WHO <nick>`: a nick no 352 answered for is not on IRC */
-    if (chan_name[0] != '#' && chan_name[0] != '&')
+    if (!isupport_is_channel(state, chan_name))
       invite_check_end(state, chan_name);
 
     chan_t *c = channel_find(state, chan_name);
@@ -740,11 +745,11 @@ void parser_handle_line(bot_state_t *state, char *line) {
     if (message && *message == ':')
       message++;
 
-    if (nick && dest && message && (dest[0] == '#' || dest[0] == '&')) {
+    if (nick && message && isupport_is_channel(state, dest)) {
       /* text to a channel: only the flood counters look at it */
       if (user && host)
         chanflood_on_text(state, dest, nick, user, host, message);
-    } else if (nick && dest && message) {
+    } else if (nick && dest && message && irc_casecmp(dest, state->current_nick) == 0) {
       size_t msg_len = strlen(message);
       char src_nuh[MAX_MASK_LEN];
       src_nuh[0] = '\0';
@@ -785,7 +790,7 @@ void parser_handle_line(bot_state_t *state, char *line) {
     if (message && *message == ':')
       message++;
     if (nick && user && host && dest && message) {
-      if (dest[0] == '#' || dest[0] == '&') {
+      if (isupport_is_channel(state, dest)) {
         chanflood_on_text(state, dest, nick, user, host, message);
       } else if (irc_casecmp(dest, state->current_nick) == 0 &&
                  message[0] != '\001') {

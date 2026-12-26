@@ -57,12 +57,27 @@ void isupport_reset(bot_state_t *state) {
   g_casemap = CASEMAP_RFC1459;
   is->modes = ISUPPORT_MODES_DEFAULT;
   is->nicklen = NICKLEN_DEFAULT;
+  memcpy(is->chantypes, CHANTYPES_DEFAULT, sizeof(CHANTYPES_DEFAULT));
   usnprintf(is->prefix_modes, sizeof(is->prefix_modes), "ov");
   usnprintf(is->prefix_syms, sizeof(is->prefix_syms), "@+");
   usnprintf(is->cm_a, sizeof(is->cm_a), "beI");
   usnprintf(is->cm_b, sizeof(is->cm_b), "k");
   usnprintf(is->cm_c, sizeof(is->cm_c), "l");
   usnprintf(is->cm_d, sizeof(is->cm_d), "imnpst");
+}
+
+bool isupport_is_channel(const bot_state_t *state, const char *name) {
+  return name && name[0] && strchr(state->isup.chantypes, name[0]) != NULL;
+}
+
+bool valid_new_user_name(const bot_state_t *state, const char *name) {
+  if (!name || !name[0] || strlen(name) > 63 ||
+      name[0] == '#' || name[0] == '&' || isupport_is_channel(state, name))
+    return false;
+  for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+    if (*p <= 0x20 || *p >= 0x7f || strchr("*?!@|:%,", *p))
+      return false;
+  return true;
 }
 
 /* Unix timestamp: 1..20 digits, overflow-checked; 0 when malformed. */
@@ -106,6 +121,20 @@ static void isupport_token(bot_state_t *state, const char *tok) {
   const char *val = eq ? eq + 1 : "";
   size_t vl = strlen(val);
 
+  if (nl == 9 && strncmp(tok, "CHANTYPES", 9) == 0) {
+    if (neg) {
+      memcpy(is->chantypes, CHANTYPES_DEFAULT, sizeof(CHANTYPES_DEFAULT));
+    } else if (eq && vl <= CHANTYPES_MAX) {
+      for (size_t i = 0; i < vl; i++) {
+        unsigned char c = (unsigned char)val[i];
+        if (c <= 0x20 || c >= 0x7f || strchr(",:|", c) ||
+            memchr(val, c, i))
+          return;
+      }
+      copy_field(is->chantypes, sizeof(is->chantypes), val, vl);
+    }
+    return;
+  }
   if (nl == 7 && strncmp(tok, "NETWORK", 7) == 0) {
     /* the network check (pool.c) compares it; an unusable value reads as
      * none sent */

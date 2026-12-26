@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "bot.h"
+#include "bot_resolve.h"
 #include "utf8_cut.h"
 #include "cfg_delta.h"
 #include <arpa/inet.h>
@@ -87,8 +88,17 @@ static struct addrinfo *g_dial_res, *g_dial_ai;
 static time_t g_dial_started;
 static int g_dial_flags;
 static char g_dial_hub[256];
+/* The hub name being looked up on a resolver thread (bot_resolve.c): its job
+ * id (0 = none), when it started, and the name for the log line.  Not a
+ * timeout code of getaddrinfo's: */
+#define HUB_RESOLVE_TIMED_OUT (-0x7ffe)
+static uint64_t g_dial_rid;
+static time_t g_dial_rid_started;
+static char g_dial_host[256];
 
 static void hub_dial_free(void) {
+  if (g_dial_rid) bot_resolve_cancel(g_dial_rid); /* a late answer is dropped */
+  g_dial_rid = 0;
   if (g_dial_res) freeaddrinfo(g_dial_res);
   g_dial_res = g_dial_ai = NULL;
 }
@@ -667,6 +677,16 @@ void hub_client_disconnect(bot_state_t *state) {
                     time(NULL) - state->hub_connect_time >= LINK_STABLE_SECS;
   if (auth_state == HUB_AUTH_SENT_UUID && g_auth_closed && !g_auth_answered)
     hub_auth_dropped(state, state->hub_dial_idx);
+  if (was_up && !g_auth_v2) {
+    /* 2026-12-23 #2: a legacy link ended; the hub may be 2.5.7 by now.  The
+     * next dial uses v2 again: a real 2.5.6 hub drops that frame once
+     * (hub_auth_dropped -> one legacy try), so it costs one extra attempt per
+     * link and never loops. */
+    int lx = state->hub_dial_idx;
+    if (lx >= 0 && lx < state->hub_count && lx < MAX_HUBS &&
+        state->hubs[lx].auth_mode == HUB_AUTHMODE_LEGACY)
+      state->hubs[lx].auth_mode = HUB_AUTHMODE_V2;
+  }
   if (auth_state == HUB_AUTH_SENT_SIGNATURE && g_auth_closed && !state->hub_authenticated)
     rekey_login_refused(state);
   state->rekey_sent_at = 0; /* an answer on this link is no longer coming */
@@ -685,6 +705,7 @@ void hub_client_disconnect(bot_state_t *state) {
   join_gate_hub_down(state);     /* hm| is this link's word only */
   chan_state_hub_down(state);    /* the next hub link gets the list afresh */
   state->irc_link_sent[0] = '\0'; /* ...and gets the IRC link state again */
+  tls_report_hub_down();         /* ...and the certificate check of that link */
   state->hub_connect_time = 0;
   auth_state = HUB_AUTH_NONE;
   hub_rx_reset();
@@ -793,6 +814,16 @@ void hub_client_sync_hostmask(bot_state_t *state) {
                         state->actual_hostname_ts);
 }
 
+/* The statics of the hub dial and pong pacing, moved with the rest by bot_clock_rebase. */
+void hub_client_clock_shift(long long d, time_t now) {
+  if (g_dial_started > 0) g_dial_started = g_dial_started + (time_t)d < 1 ? 1 : g_dial_started + (time_t)d;
+  if (g_dial_rid_started > 0) g_dial_rid_started = g_dial_rid_started + (time_t)d < 1 ? 1 : g_dial_rid_started + (time_t)d;
+  if (last_pong_sent > 0) last_pong_sent = last_pong_sent + (time_t)d < 1 ? 1 : last_pong_sent + (time_t)d;
+  if (g_dial_started > now) g_dial_started = now;
+  if (g_dial_rid_started > now) g_dial_rid_started = now;
+  if (last_pong_sent > now) last_pong_sent = now;
+}
+
 /* Phase 4 (presence v2 J): the bot's link-order counter.  Read from
  * LINK_ORD_FILE, and bumped+persisted once per hub link (hub_client_link_ord_bump),
  * so a bot that moves hubs carries a strictly larger value to its new hub than
@@ -876,7 +907,9 @@ void hub_client_send_presence(bot_state_t *state, bool force) {
                           : NULL;
     /* Explicit precision: a server name longer than the presence field is
      * truncated on purpose, not an oversight. */
-    if (state->actual_server_name[0])
+    /* BA-4: only a host name goes into the '|' frame; the IRC server's own
+     * text could carry a '|' and shift the fields after it */
+    if (state->actual_server_name[0] && server_name_ok(state->actual_server_name))
       usnprintf(server, sizeof(server), "%.*s", (int)sizeof(server) - 1,
                state->actual_server_name);
     else if (cfg)
@@ -932,11 +965,11 @@ static void upgrade_field(char *dst, size_t dst_size, const char *src) {
 
 /* id|uuid|cur_ver|variant|arch|libc|ready|reason */
 /* id|uuid|phase|code|note */
-static void hub_client_send_upgrade_progress(bot_state_t *state, const char *id,
+static bool hub_client_send_upgrade_progress(bot_state_t *state, const char *id,
                                              const char *status) {
   char payload[MAX_BUFFER / 8];
   int n = usnprintf(payload, sizeof(payload), "%s|%s|%s", id, state->bot_uuid, status);
-  if (n > 0 && n < (int)sizeof(payload)) hub_send_frame(state, CMD_UPGRADE_PROGRESS, payload, n);
+  return n > 0 && n < (int)sizeof(payload) && hub_send_frame(state, CMD_UPGRADE_PROGRESS, payload, n);
 }
 
 static void hub_client_commit_now(bot_state_t *state, const char *id, const char *ver,
@@ -954,7 +987,7 @@ static void hub_client_stage_report(bot_state_t *state) {
    * know this host could not take its first choice. */
   bool fell_back = strncmp(status, "staged|", 7) == 0 && strstr(status, "; the ") != NULL;
   log_message(fell_back ? L_INFO : L_DEBUG, state, "[UPGRADE] Stage of %s: %s\n", id, status);
-  hub_client_send_upgrade_progress(state, id, status);
+  if (!hub_client_send_upgrade_progress(state, id, status)) updater_stage_unsaid();
 }
 
 void hub_client_stage_tick(bot_state_t *state) {
@@ -1241,6 +1274,8 @@ static void hub_client_handle_upgrade_prepare(bot_state_t *state,
     usnprintf(state->upgrade_variant, sizeof(state->upgrade_variant), "%s",
              variant[0] ? variant : updater_host_variant());
     state->upgrade_prepared = time(NULL);
+    state->upgrade_alive = state->upgrade_prepared;
+    state->upgrade_link = state->link_ord;
   }
   (void)kind; /* the artifact kind is chosen from the manifest at COMMIT */
   hub_client_send_upgrade_ready(state, id, ready, reason);
@@ -1253,6 +1288,9 @@ static void hub_client_handle_upgrade_stage(bot_state_t *state, const char *payl
   char id[64] = "";
   wire_field(payload, 0, id, sizeof(id));
   if (!id[0] || !state->upgrade_id[0] || strcmp(state->upgrade_id, id) != 0) return;
+  /* A STAGE of the run this bot acknowledged is a sign of life of that run. */
+  state->upgrade_alive = time(NULL);
+  state->upgrade_link = state->link_ord;
   updater_stage_start(state->executable_path, id, state->upgrade_target, state->upgrade_variant);
 }
 
@@ -1284,7 +1322,12 @@ static void hub_client_handle_upgrade_commit(bot_state_t *state,
                                    "commit version differs from prepare");
     return;
   }
-  if (time(NULL) - state->upgrade_prepared > UPGRADE_PREPARE_TTL) {
+  /* Stale: the PREPARE is past its absolute bound, or the link it was heard
+   * on is gone and nothing of the run has been heard for the TTL since. */
+  time_t now_c = time(NULL);
+  if (now_c - state->upgrade_prepared > UPGRADE_PREPARE_MAX ||
+      (state->upgrade_link != state->link_ord &&
+       now_c - state->upgrade_alive > UPGRADE_PREPARE_TTL)) {
     state->upgrade_id[0] = '\0';
     hub_client_send_upgrade_result(state, id, "skip", "prepare expired");
     return;
@@ -1343,6 +1386,7 @@ static void hub_client_handle_upgrade_abort(bot_state_t *state,
   state->upgrade_id[0] = '\0';
   state->upgrade_commit_wait[0] = '\0';
   state->upgrade_prepared = 0;
+  state->upgrade_alive = 0;
   /* Only the run that installed the build we are running may take it back.
    * A bot that refused the COMMIT (a bad hash, no .ircbot.pass) never moved,
    * and its <exe>.prev is the build from before an earlier, completed run:
@@ -2576,10 +2620,11 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
    * When such lines ARE present the "replace to drop stale UUIDs" semantics
    * still hold, because parsing rebuilds the whole set. */
   bool has_user_lines = false, has_mask_lines = false, has_trust_set = false;
-  bool has_access_lines = false, has_pool_lines = false;
+  bool has_access_lines = false, has_pool_lines = false, has_tls_lines = false;
   for (const char *p = payload; *p; ) {
     if ((p[0] == 'a' || p[0] == 'o') && p[1] == '|') has_user_lines = true;
     else if ((p[0] == 'N' || p[0] == 'S' || p[0] == 'R') && p[1] == '|') has_pool_lines = true;
+    else if (p[0] == 'J' && p[1] == '|') has_tls_lines = true;
     else if (p[0] == 'm' && p[1] == '|') has_mask_lines = true;
     else if (p[0] == 'u' && (p[1] == 'f' || p[1] == 'c') && p[2] == '|') has_access_lines = true;
     else if (p[0] == 'T' && p[1] == '|') has_trust_set = true;
@@ -2607,8 +2652,11 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
    * it replaces ours; the old text tells whether anything changed. */
   static char pool_before[POOL_RECORDS_MAX], pool_after[POOL_RECORDS_MAX];
   int pool_before_n = 0;
+  bool keep_tls = false;
   if (has_pool_lines) {
     pool_before_n = pool_format_lines(state, pool_before, sizeof(pool_before));
+    keep_tls = !has_tls_lines && !state->hub_link_v2; /* a 2.5.6 hub never sends J| */
+    if (keep_tls) pool_tls_keep_begin(state);
     pool_clear(state);
   }
   /* uf| / uc| (user_flags plan): the hub's set replaces ours like a|/o|/m|. */
@@ -2997,6 +3045,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
 
     case 'N': /* N|/S|/R|: the server pool and this bot's order (pool.c) */
     case 'S':
+    case 'J': /* J|: a pool server's TLS setting (2.5.7; a 2.5.6 bot logs and skips it) */
     case 'R': {
       if (type == 'N') state->pool_hub_seen = true;
       unsigned int had = state->pool_order_known ? state->pool_order.gen : 0;
@@ -3099,6 +3148,7 @@ static void hub_client_process_config_data(bot_state_t *state, const char *paylo
   updates += access_table_changes(state, saved_uflags, saved_uflag_count,
                                   saved_uchans, saved_uchan_count);
   if (has_pool_lines) {
+    if (keep_tls) pool_tls_keep_end(state);
     int pool_after_n = pool_format_lines(state, pool_after, sizeof(pool_after));
     if (pool_after_n != pool_before_n ||
         (pool_after_n > 0 && memcmp(pool_before, pool_after, (size_t)pool_after_n) != 0)) {
@@ -3212,8 +3262,10 @@ static void chan_who_send(bot_state_t *state, const char *id, const char *chan) 
  * channel may have changed since the probe), act once, report. */
 static void chan_elect_do(bot_state_t *state, const char *payload) {
   char id[64] = "", kind[16] = "", chan[MAX_CHAN] = "", req[64] = "";
-  char nick[CHAN_DO_NICK_MAX + 2] = "", mask[MAX_MASK_LEN] = "";
-  int n = usscanf(payload, "%63[^|]|%15[^|]|%64[^|]|%63[^|]|%31[^|]|%255[^|\r\n]",
+  /* the nick may arrive escaped ("|" = %7C): three bytes a character, +1 so a longer one is
+   * read whole and refused, never cut */
+  char nick[3 * CHAN_DO_NICK_MAX + 2] = "", mask[MAX_MASK_LEN] = "";
+  int n = usscanf(payload, "%63[^|]|%15[^|]|%64[^|]|%63[^|]|%118[^|]|%255[^|\r\n]",
                  id, kind, chan, req, nick, mask);
   field_unescape_inplace(chan); /* names travel escaped (plan H3) */
   field_unescape_inplace(nick);
@@ -3636,8 +3688,8 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
      * our own channel state; the hub hands the action to one bot that said
      * yes, so a bot that cannot must say no rather than stay quiet. */
     if (payload && payload_len > 0) {
-      char p_id[64], p_kind[16], p_chan[MAX_CHAN];
-      if (usscanf(payload, "%63[^|]|%15[^|]|%64[^|\r\n]", p_id, p_kind, p_chan) == 3) {
+      char p_id[64], p_kind[16], p_chan[MAX_CHAN + 1]; /* one more than a name: a longer one is not cut to fit */
+      if (usscanf(payload, "%63[^|]|%15[^|]|%65[^|\r\n]", p_id, p_kind, p_chan) == 3) {
         field_unescape_inplace(p_chan);
         const char *why = chan_elect_cannot(state, p_kind, p_chan);
         char ack[160];
@@ -3716,7 +3768,42 @@ static void hub_handle_response(bot_state_t *state, int cmd, char *payload,
   }
 }
 
+/* Under the async lookup: the dial in flight waits for a name. */
+/* The hub's address is resolved: dial it, or the attempt failed. */
+static void hub_resolved(bot_state_t *state, const char *host, int gai_err, struct addrinfo *res) {
+  if (gai_err != 0) {
+    log_message(L_INFO, state, "[HUB] Cannot resolve hub address '%s': %s\n",
+                host, gai_err == HUB_RESOLVE_TIMED_OUT ? "the lookup timed out"
+                                                       : gai_strerror(gai_err));
+    state->hub_connecting = false;
+    hub_attempt_failed(state);
+    return;
+  }
+  g_dial_res = g_dial_ai = res;
+  hub_dial_next(state);
+}
+
+/* The lookup of a hub name in flight: its answer, or its bound. */
+static void hub_resolve_poll(bot_state_t *state) {
+  int rc = 0;
+  struct addrinfo *res = NULL;
+  int got = bot_resolve_take(g_dial_rid, &rc, &res);
+  if (got == 0) {
+    if (time(NULL) - g_dial_rid_started <= BOT_RESOLVE_WAIT_SECS) return;
+    bot_resolve_cancel(g_dial_rid);
+    rc = HUB_RESOLVE_TIMED_OUT;
+  } else if (got < 0) {
+    rc = EAI_AGAIN;
+  }
+  g_dial_rid = 0;
+  hub_resolved(state, g_dial_host, rc, rc == 0 ? res : NULL);
+}
+
 void hub_client_connect(bot_state_t *state) {
+  if (g_dial_rid) {
+    hub_resolve_poll(state);
+    return;
+  }
   if (state->hub_fd != -1 && !state->hub_connected && g_dial_ai) {
     if (time(NULL) - g_dial_started > HUB_DIAL_TIMEOUT) hub_dial_failed(state);
     return;
@@ -3845,26 +3932,23 @@ void hub_client_connect(bot_state_t *state) {
     host = hub_tmp + 1;
   }
 
-  /* Accept either a literal IP (v4/v6) or a DNS name here: getaddrinfo()
-   * handles both, so there's no need to special-case inet_pton() first. */
-  struct addrinfo hints, *res = NULL;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-
-  int gai_err = getaddrinfo(host, port_str, &hints, &res);
-  if (gai_err != 0) {
-    log_message(L_INFO, state, "[HUB] Cannot resolve hub address '%s': %s\n",
-                host, gai_strerror(gai_err));
-    state->hub_connecting = false;
-    hub_attempt_failed(state);
-    return;
-  }
-
   usnprintf(g_dial_hub, sizeof(g_dial_hub), "%s", hub_original);
   hub_dial_free();
-  g_dial_res = g_dial_ai = res;
-  hub_dial_next(state);
+  /* An address literal is answered at once; a name goes to a resolver thread
+   * (bot_resolve.c) and the dial goes on when hub_resolve_poll has its answer. */
+  if (bot_resolve_literal(host)) {
+    struct addrinfo *res = NULL;
+    int gai_err = bot_resolve_numeric(host, port_str, &res);
+    hub_resolved(state, host, gai_err, res);
+    return;
+  }
+  g_dial_rid = bot_resolve_start(BOT_RESOLVE_HUB, host, port_str);
+  if (!g_dial_rid) {
+    hub_resolved(state, host, EAI_AGAIN, NULL);
+    return;
+  }
+  usnprintf(g_dial_host, sizeof(g_dial_host), "%s", host);
+  g_dial_rid_started = time(NULL);
 }
 
 /* The dial is up: back to a blocking socket (the frame writes stay whole,
@@ -3880,6 +3964,7 @@ static void hub_dial_up(bot_state_t *state, int sockfd) {
 
   state->hub_fd = sockfd;
   state->hub_connected = true;
+  state->hub_link_up_at = time(NULL); /* 2026-12-23 #7: the handshake limits start here, not at the lookup */
   state->hub_authenticated = false;
   auth_state = HUB_AUTH_NONE;
   usnprintf(state->current_hub, sizeof(state->current_hub), "%s", g_dial_hub);

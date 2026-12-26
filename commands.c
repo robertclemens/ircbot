@@ -671,8 +671,14 @@ static void run_user_command(bot_state_t *state, const char *nick,
   } else {
     log_user_command(state, is_admin ? "CMD_ADMIN" : "CMD_OP", auth_user,
                      user_host, command, arg1, arg2, arg3);
+    unsigned fails = config_save_failures();
     dispatch_user_command(state, nick, user_host, auth_user, is_admin, is_op,
                           command, arg1, arg2, arg3, argline);
+    /* BA-2: a command that confirmed a change whose save failed says so, here
+     * once for every command (the change holds until a restart) */
+    if (config_save_failures() != fails && strcasecmp(command, "rekey") != 0) /* rekey says it itself (key UNCHANGED) */
+      irc_printf(state, "PRIVMSG %s :Warning: the change could not be saved to disk (%s); "
+                 "it holds until the bot restarts, saving is retried.\r\n", nick, config_save_why());
   }
   secure_wipe(argbuf, sizeof(argbuf));
 }
@@ -1244,6 +1250,12 @@ static user_record_t *user_by_name(bot_state_t *state, const char *name) {
   return NULL;
 }
 
+/* Channel commands also take stored #/& names when offline or when the
+ * current server has a narrower list. Only unprefixed names get a '#'. */
+static bool explicit_chan_arg(const bot_state_t *state, const char *arg) {
+  return arg && (arg[0] == '#' || arg[0] == '&' || isupport_is_channel(state, arg));
+}
+
 /* The flag this command line needs from admin `me`, 0 for none (a view, your
  * own key, or a target that does not exist -- the command answers that). */
 static char bot_cmd_flag(bot_state_t *state, const user_record_t *me, const char *command,
@@ -1254,12 +1266,13 @@ static char bot_cmd_flag(bot_state_t *state, const user_record_t *me, const char
   if (strcasecmp(command, "chnick") == 0) {
     /* a rename of a user record follows the target's role like 'x'; a bot's
      * own nick or a trusted bot stays +b */
-    const user_record_t *ct = arg1 ? user_by_name(state, arg1) : NULL;
+    const user_record_t *ct = arg1 && irc_casecmp(state->target_nick, arg1) != 0
+                                  ? user_by_name(state, arg1) : NULL;
     return !ct ? f : ct->type == 'a' ? 'a' : 'o';
   }
   if (f != 'x') return f;
   if (strcasecmp(command, "chkey") == 0) {
-    if (arg1 && arg1[0] == '#') return 'c';              /* chkey #chan <key> */
+    if (isupport_is_channel(state, arg1)) return 'c';              /* chkey #chan <key> */
     if (me && arg1 && strcasecmp(arg1, me->name) == 0) return 0;  /* your own key */
   }
   const user_record_t *t = user_by_name(state, arg1);
@@ -1304,7 +1317,7 @@ static void user_chan_command(bot_state_t *state, const char *nick, const char *
     return;
   }
   char chan[MAX_CHAN];
-  if (usnprintf(chan, sizeof(chan), "%s%s", (arg1[0] == '#' || arg1[0] == '&') ? "" : "#",
+  if (usnprintf(chan, sizeof(chan), "%s%s", explicit_chan_arg(state, arg1) ? "" : "#",
                arg1) >= (int)sizeof(chan) ||
       !access_chan_name_ok(chan)) {
     irc_printf(state, "PRIVMSG %s :Error: '%s' is not a channel.\r\n", nick, arg1);
@@ -1377,6 +1390,11 @@ static void nth_word(const char *line, int n, char *out, size_t cap) {
     }
     p += l;
   }
+}
+
+/* A channel-bound oper also reserves a wildcard tombstone. */
+static bool oper_bindings_fit(int existing, int count, const char *first) {
+  return existing + count + (strcmp(first, "*") != 0) <= MAX_CHAN_BINDS;
 }
 
 /* Plan R2: whether uuid is the last live admin holding +a. */
@@ -1478,6 +1496,12 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                                   user_record_t *auth_user, bool is_admin,
                                   bool is_op, char *command, char *arg1,
                                   char *arg2, char *arg3, char *argline) {
+  if (strcasecmp(command, "chkey") == 0 && isupport_is_channel(state, arg1) &&
+      user_by_name(state, arg1)) {
+    irc_printf(state, "PRIVMSG %s :Error: ambiguous chkey target; rename the user or use chanmode.\r\n",
+               nick);
+    return;
+  }
   if (is_admin) {
     /* opt 'h' (OPT_HUB_ONLY_MUTATIONS): when set by the network, the bot
      * refuses local mutation of hub-authoritative records.  These commands
@@ -1568,6 +1592,16 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
           irc_disconnect(state);
         }
       } else {
+        /* the help says "the next server": hub-managed, the load-based pick
+         * would take the first free slot again, usually the one just left (BB-7) */
+        if (state->hub_count > 0 && !pool_local_fallback(state)) {
+          int nx = pool_next_slot(state, time(NULL));
+          if (nx >= 0) {
+            state->current_server_index = nx;
+            state->jump_slot1 = nx + 1;
+            state->jump_why = "jump";
+          }
+        }
         irc_printf(state, "QUIT :Jumping servers...\r\n");
         irc_disconnect(state);
       }
@@ -1577,7 +1611,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         irc_printf(state, "PRIVMSG %s :Syntax: join <#channel>\r\n", nick);
         return;
       }
-      int cn_len = (arg1[0] == '#')
+      int cn_len = explicit_chan_arg(state, arg1)
                        ? usnprintf(channel_name, sizeof(channel_name), "%s", arg1)
                        : usnprintf(channel_name, sizeof(channel_name), "#%s", arg1);
       /* a cut name must not pass as a different, shorter channel (CM-5) */
@@ -1624,10 +1658,13 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         return;
       }
       char channel_name[MAX_CHAN];
-      if (arg1[0] == '#') {
-        usnprintf(channel_name, sizeof(channel_name), "%s", arg1);
-      } else {
-        usnprintf(channel_name, sizeof(channel_name), "#%s", arg1);
+      int cn_len = usnprintf(channel_name, sizeof(channel_name), "%s%s",
+                             explicit_chan_arg(state, arg1) ? "" : "#", arg1);
+      if (cn_len < 0 || (size_t)cn_len >= sizeof(channel_name) ||
+          !valid_chan_name(channel_name, strlen(channel_name))) {
+        irc_printf(state, "PRIVMSG %s :Error: %.64s is not a channel name.\r\n", nick,
+                   arg1);
+        return;
       }
       chan_t *c = channel_find(state, channel_name);
       if (c) {
@@ -1836,13 +1873,29 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                    nick);
       }
       irc_printf(state, "PRIVMSG %s :| Uptime   : %s\r\n", nick, uptime_str);
-      char tls_str[128];
-      if (!state->is_ssl)
-        usnprintf(tls_str, sizeof(tls_str), "NO");
-      else if (state->irc_tls_verified)
-        usnprintf(tls_str, sizeof(tls_str), "YES (verified)");
-      else
-        usnprintf(tls_str, sizeof(tls_str), "YES (UNVERIFIED: %s)", state->irc_tls_why);
+      char tls_str[160];
+      {
+        /* the setting of the server it is on, then what the link really is */
+        slot_tls_t cur;
+        int ci = state->irc_server_idx;
+        const char *cs = ci >= 0 && ci < state->server_count ? state->server_list[ci] : NULL;
+        char ch[256] = "";
+        int cp = 6667;
+        if (cs) {
+          const char *cc = strrchr(cs, ':');
+          usnprintf(ch, sizeof(ch), "%.*s", cc ? (int)(cc - cs) : (int)strlen(cs), cs);
+          if (cc && cc[1]) cp = atoi(cc + 1);
+        }
+        pool_slot_tls(state, ci, ch, cp, &cur);
+        const char *setting = cs ? pool_slot_tls_word(&cur) : "?";
+        if (!state->is_ssl)
+          usnprintf(tls_str, sizeof(tls_str), "NO, tls %s", setting);
+        else if (state->irc_tls_verified)
+          usnprintf(tls_str, sizeof(tls_str), "YES (verified), tls %s", setting);
+        else
+          usnprintf(tls_str, sizeof(tls_str), "YES (UNVERIFIED: %s), tls %s", state->irc_tls_why,
+                    setting);
+      }
       irc_printf(state, "PRIVMSG %s :| Network  : %s (%s, TLS: %s)\r\n",
                  nick, srv, conn_str, tls_str);
 
@@ -1882,7 +1935,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       {
         /* Build IN channel list */
         char in_buf[800] = "", out_buf[400] = "";
-        int in_off = 0, out_off = 0;
+        int in_off = 0, out_off = 0, in_cut = 0, out_cut = 0; /* entries that did not fit (BB-4) */
         for (chan_t *c = state->chanlist; c; c = c->next) {
           if (!c->is_managed) continue;
           char entry[128];
@@ -1896,6 +1949,8 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
             if (in_off + elen < (int)sizeof(in_buf) - 1) {
               memcpy(in_buf + in_off, entry, (size_t)elen);
               in_off += elen; in_buf[in_off] = '\0';
+            } else {
+              in_cut++;
             }
           } else {
             int elen = (int)strlen(c->name);
@@ -1905,6 +1960,8 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
             if (out_off + elen < (int)sizeof(out_buf) - 1) {
               memcpy(out_buf + out_off, c->name, (size_t)elen);
               out_off += elen; out_buf[out_off] = '\0';
+            } else {
+              out_cut++;
             }
           }
         }
@@ -1932,6 +1989,10 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         }
         if (out_buf[0])
           irc_printf(state, "PRIVMSG %s :| (OUT) %s\r\n", nick, out_buf);
+        /* a cut list never passes for a whole one (BB-4) */
+        if (in_cut + out_cut > 0)
+          irc_printf(state, "PRIVMSG %s :| (+%d more channels not shown)\r\n",
+                     nick, in_cut + out_cut);
       }
 
       /* Access Control — counts only */
@@ -1963,16 +2024,20 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         }
         /* Configured hubs */
         {
-          char hubs_line[300] = ""; int hoff = 0;
+          char hubs_line[300] = ""; int hoff = 0, hcut = 0;
           for (int i = 0; i < state->hub_count; i++) {
             int hlen = (int)strlen(state->hubs[i].addr);
             if (hoff + (hoff ? 2 : 0) + hlen < (int)sizeof(hubs_line) - 1) {
               if (hoff) { hubs_line[hoff++] = ','; hubs_line[hoff++] = ' '; }
               memcpy(hubs_line + hoff, state->hubs[i].addr, (size_t)hlen);
               hoff += hlen; hubs_line[hoff] = '\0';
+            } else {
+              hcut++;
             }
           }
           irc_printf(state, "PRIVMSG %s :| Hubs   : %s\r\n", nick, hubs_line);
+          if (hcut > 0) /* BB-4 */
+            irc_printf(state, "PRIVMSG %s :| (+%d more hubs not shown)\r\n", nick, hcut);
         }
         /* Bots — word-wrap, truncate after 100 */
         if (state->trusted_bot_count > 0) {
@@ -2046,7 +2111,13 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         irc_printf(state, "PRIVMSG %s :Syntax: chnick <oldnick> <newnick>\r\n", nick);
         return;
       }
-      if (!is_valid_bot_nick(arg2)) {
+      bool renaming_user = user_by_name(state, arg1) &&
+                           irc_casecmp(state->target_nick, arg1) != 0;
+      if (renaming_user && !valid_new_user_name(state, arg2)) {
+        irc_printf(state, "PRIVMSG %s :Error: invalid user name.\r\n", nick);
+        return;
+      }
+      if (!renaming_user && !is_valid_bot_nick(arg2)) {
           irc_printf(state,
               "PRIVMSG %s :Error: New nick too long (max %d chars).\r\n",
               nick, MAX_NICK - 1);
@@ -2275,7 +2346,9 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       const char *what = add_admin ? "+admin" : "+oper";
       /* the 4th word (user_flags plan U4/U5): an admin's flags, an oper's
        * channels -- required, no default */
-      char acc[512];
+      /* room for 16 whole channel names: the argument line is under 1025 bytes, so
+       * a list is never cut in the middle of a name (BB-5) */
+      char acc[16 * MAX_CHAN + 16];
       nth_word(argline, 3, acc, sizeof(acc));
       if (!arg1 || !arg2 || !arg3 || !acc[0]) {
         irc_printf(state,
@@ -2296,11 +2369,11 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       if (add_admin) {
         if (!access_flags_edit("", acc, flags, sizeof(flags)) || !flags[0]) {
           irc_printf(state, "PRIVMSG %s :Error: flags are +a (full admin) or letters from "
-                            "bchou (e.g. +chu).\r\n", nick);
+                            "bchosu (e.g. +chu).\r\n", nick);
           return;
         }
       } else {
-        char work[512];
+        char work[sizeof(acc)];
         usnprintf(work, sizeof(work), "%s", acc);
         char *save = NULL;
         bool bad = false;
@@ -2323,14 +2396,9 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         irc_printf(state, "PRIVMSG %s :Error: name too long (max 63).\r\n", nick);
         return;
       }
-      /* Same uniqueness as chnick, plus a plain charset: no wildcard, mask or
-       * separator characters (review 2026-12-13 CM-11). */
-      for (const char *q = arg1; *q; q++) {
-        if ((unsigned char)*q <= ' ' || (unsigned char)*q >= 0x7f || strchr("*?!@|:%,", *q)) {
-          irc_printf(state, "PRIVMSG %s :Error: name may not contain spaces or "
-                            "any of * ? ! @ | : %% ,\r\n", nick);
-          return;
-        }
+      if (!valid_new_user_name(state, arg1)) {
+        irc_printf(state, "PRIVMSG %s :Error: invalid user name.\r\n", nick);
+        return;
       }
       bool name_clash = irc_casecmp(state->target_nick, arg1) == 0;
       for (int i = 0; i < state->trusted_bot_count && !name_clash; i++) {
@@ -2367,7 +2435,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         return;
       }
       if ((add_admin && state->uflag_record_count >= MAX_USER_FLAGS) ||
-          (!add_admin && state->uchan_record_count + nchans + 1 > MAX_CHAN_BINDS)) {
+          (!add_admin && !oper_bindings_fit(state->uchan_record_count, nchans, chans[0]))) {
         irc_printf(state, "PRIVMSG %s :Error: flag / channel table full.\r\n", nick);
         return;
       }
@@ -2433,7 +2501,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       usnprintf(old, sizeof(old), "%s", access_user_flags(state, t->uuid));
       if (!access_flags_edit(old, arg2, nw, sizeof(nw)) || !nw[0]) {
         irc_printf(state, "PRIVMSG %s :Error: flags are +a (full admin) or letters from "
-                          "bchou; +x-y changes some.\r\n", nick);
+                          "bchosu; +x-y changes some.\r\n", nick);
         return;
       }
       if (!strchr(nw, 'a') && last_full_admin(state, t->uuid)) {
@@ -2789,9 +2857,11 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                  : state->hub_count > 0     ? "hub pool"
                                             : "local list");
       irc_printf(state, "PRIVMSG %s :+----------------------------------------------------------------------------\r\n", nick);
-      int shown = 0;
-      for (int i = 0; i < state->server_count && shown < BOT_STATUS_MAX_LINES;
-           i++) {
+      int shown = 0, total = 0;
+      const int cap = reply_row_cap(state); /* a DCC chat gets every row (BB-4) */
+      for (int i = 0; i < state->server_count; i++)
+        if (state->server_list[i]) total++;
+      for (int i = 0; i < state->server_count && shown < cap; i++) {
         const char *s = state->server_list[i];
         if (!s) continue;
         char host[256];
@@ -2813,15 +2883,18 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
         irc_server_block_desc(state, i, held, sizeof(held));
         char note[96] = "";
         if (held[0]) usnprintf(note, sizeof(note), "  [%s]", held);
-        irc_printf(state, "PRIVMSG %s :| %s %-*s  port %-7s%s\r\n", nick,
-                   marker, host_w, host, port, note);
+        slot_tls_t stl;
+        pool_slot_tls(state, i, host, colon && colon[1] ? atoi(colon + 1) : 6667, &stl);
+        irc_printf(state, "PRIVMSG %s :| %s %-*s  port %-7s tls %-9s%s\r\n", nick,
+                   marker, host_w, host, port, pool_slot_tls_word(&stl), note);
         shown++;
       }
       if (state->hub_count > 0 && !pool_local_fallback(state)) {
         /* Pool entries the dial list leaves out, and the dormant local list. */
         const pool_entry_t *un[MAX_POOL_SERVERS];
         int nu = pool_unlisted(state, un, MAX_POOL_SERVERS);
-        for (int i = 0; i < nu && shown < BOT_STATUS_MAX_LINES; i++, shown++) {
+        total += nu + state->local_server_count;
+        for (int i = 0; i < nu && shown < cap; i++, shown++) {
           if (pool_entry_eligible(un[i])) {
             irc_printf(state, "PRIVMSG %s :|   %-*s  port %-7d  [not in this bot's server order]\r\n",
                        nick, host_w, un[i]->s.host, un[i]->s.port);
@@ -2831,8 +2904,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                      un[i]->s.host, un[i]->s.port, pool_state_name(un[i]->s.state),
                      un[i]->s.seen[0] ? ": " : "", un[i]->s.seen);
         }
-        for (int i = 0; i < state->local_server_count && shown < BOT_STATUS_MAX_LINES;
-             i++, shown++)
+        for (int i = 0; i < state->local_server_count && shown < cap; i++, shown++)
           irc_printf(state, "PRIVMSG %s :|   %-*s  local (unused: hub-managed)\r\n", nick,
                      host_w, state->local_servers[i]);
         if (state->server_count == 0)
@@ -2840,6 +2912,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                      state->pool_known ? "no usable server in the pool: waiting for one"
                                        : "no server pool from the hub yet");
       }
+      reply_rows_omitted(state, nick, total - shown, "servers");
       if (shown == 0 && state->hub_count == 0)
         irc_printf(state, "PRIVMSG %s :| (no servers configured)\r\n", nick);
       else if (connected_idx >= 0)
@@ -2855,14 +2928,29 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
        * h).  Standalone: the local s| list.  pool.c, plan §5.5. */
       if (!arg1) {
         irc_printf(state,
-                   "PRIVMSG %s :Syntax: +server <irc.server.net[:port]>\r\n",
+                   "PRIVMSG %s :Syntax: +server <irc.server.net[:port]> [verify|noverify]\r\n",
                    nick);
         return;
       }
       char err[256];
-      if (servers_add(state, arg1, err, sizeof(err)))
-        irc_printf(state, "PRIVMSG %s :Added server '%s' to the %s.\r\n", nick, arg1,
-                   state->hub_count > 0 ? "hub's pool" : "server list and saved config");
+      const char *tlsw = NULL;
+      if (arg2 && *arg2) {
+        if (strcasecmp(arg2, "verify") == 0 || strcasecmp(arg2, "noverify") == 0 ||
+            strcasecmp(arg2, "off") == 0) {
+          tlsw = arg2;
+        } else {
+          irc_printf(state, "PRIVMSG %s :Syntax: +server <irc.server.net[:port]> "
+                            "[verify|noverify] (no word = plain text)\r\n", nick);
+          return;
+        }
+      }
+      if (servers_add_tls(state, arg1, tlsw, err, sizeof(err)))
+        irc_printf(state, "PRIVMSG %s :Added server '%s' to the %s, tls %s%s.\r\n", nick, arg1,
+                   state->hub_count > 0 ? "hub's pool" : "server list and saved config",
+                   tlsw ? tlsw : "off",
+                   tlsw ? (state->hub_count > 0 && !state->hub_link_v2
+                               ? " (kept on this bot only: the hub is 2.5.6)" : "")
+                        : " (plain text; add verify or noverify for TLS)");
       else
         irc_printf(state, "PRIVMSG %s :Error: %s.\r\n", nick, err);
     } else if (strcasecmp(command, "-server") == 0) {
@@ -3131,6 +3219,9 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       secure_wipe(state->hub_key, sizeof(state->hub_key));
       usnprintf(state->hub_key, sizeof(state->hub_key), "%s", new_priv_b64);
       bot_self_pub_refresh(state);
+      /* an older pending key (kn|) of a 2.5.7 link must not outlive this one: the
+       * next v2 login would push and promote it over the key announced here */
+      hub_client_rekey_clear(state);
       bool rekey_saved = config_write_with_state_pass(state);
       if (!rekey_saved) {
         irc_printf(state,
@@ -3172,7 +3263,7 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
       chancmd_ban_del(state, nick, auth_user, argline);
     } else if (strcasecmp(command, "bans") == 0) {
       chancmd_bans(state, nick, argline);
-    } else if (strcasecmp(command, "chkey") == 0 && arg1 && arg1[0] == '#') {
+    } else if (strcasecmp(command, "chkey") == 0 && isupport_is_channel(state, arg1)) {
       /* chkey #chan <key>: kept as chanmode #chan +k <key> (modes.md §5.2) */
       char kargs[MAX_CHAN + MAX_KEY + 8];
       if (!arg2 || usnprintf(kargs, sizeof(kargs), "%s +k %s", arg1, arg2) >=
@@ -3247,9 +3338,10 @@ static void dispatch_user_command(bot_state_t *state, const char *nick,
                      nick);
         } else if (strcasecmp(arg1, "+server") == 0) {
           irc_printf(state,
-                     "PRIVMSG %s :Syntax: +server <irc.network.net:6667> - Add "
-                     "another irc server to the bot's server list. Port not "
-                     "required.\r\n",
+                     "PRIVMSG %s :Syntax: +server <irc.network.net:6667> [verify|noverify] - "
+                     "Add another irc server to the bot's server list. Port not "
+                     "required. No word = plain text on any port; verify = TLS with the "
+                     "certificate checked, noverify = TLS, any certificate.\r\n",
                      nick);
         } else if (strcasecmp(arg1, "-server") == 0) {
           irc_printf(state,

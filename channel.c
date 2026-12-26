@@ -844,7 +844,9 @@ void chan_access_accept_key(bot_state_t *state, const char *channel,
 void chan_key_refresh(chan_t *c) {
   /* a shorter key must not leave the old key's tail behind the NUL (CH-4) */
   secure_wipe(c->key, sizeof(c->key));
-  usnprintf(c->key, sizeof(c->key), "%s", c->l_ts > c->timestamp ? c->lkey : c->ckey);
+  const char *k = c->l_ts > c->timestamp ? c->lkey : c->ckey;
+  /* a stored ":foo" is the key `foo` on the server (the ':' is the parameter marker) */
+  usnprintf(c->key, sizeof(c->key), "%s", k[0] == ':' ? k + 1 : k);
 }
 
 /* the one key check (CG-2); "" = the key was taken off */
@@ -855,7 +857,14 @@ bool chan_learn(chan_t *c, const char *key, int modes) {
   modes &= (M_K | M_I);
   if (c->l_ts > 0 && strcmp(c->key, key) == 0 && (int)c->modes == modes) return false;
   /* past the c| stamp as well: what was just seen is the key in use */
-  c->l_ts = lww_next_ts(c->l_ts > c->timestamp ? c->l_ts : c->timestamp);
+  time_t ts = lww_next_ts(c->l_ts > c->timestamp ? c->l_ts : c->timestamp);
+  /* 2026-12-23: after this bot's clock was set back its own older stamps run
+   * ahead of the clock, and "past them" would be a stamp the hubs refuse
+   * (LWW_MAX_FUTURE).  Never stamp past 5 s short of what a hub accepts: an own
+   * record up to there is still beaten, a stamp from the old fast clock is not
+   * chased. */
+  time_t cap = time(NULL) + LWW_MAX_FUTURE - 5;
+  c->l_ts = ts > cap ? cap : ts;
   usnprintf(c->lkey, sizeof(c->lkey), "%s", key);
   c->modes = (chan_mode_t)modes;
   chan_key_refresh(c);

@@ -299,13 +299,15 @@ bool bot_comms_handle_privmsg(bot_state_t *state, const char *nick,
 /* Longest ~B2 line sent as a PRIVMSG: 512 minus ":nick!user@host PRIVMSG nick :" */
 #define B2_PRIVMSG_MAX 400
 
-static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
-                     const char *target_nick, bool irc_only, const char *format,
-                     va_list args)
+/* The command text (it can hold a channel key: KEYIS) is never logged beyond
+ * its first word, and the buffer holding it is wiped on every way out (BA-5). */
+static void b2_vsend_buf(bot_state_t *state, const trusted_bot_t *tb,
+                         const char *target_nick, bool irc_only, const char *format,
+                         va_list args, char *command_part, size_t cp_size)
     __attribute__((format(printf, 5, 0)));
-static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
-                     const char *target_nick, bool irc_only, const char *format,
-                     va_list args) {
+static void b2_vsend_buf(bot_state_t *state, const trusted_bot_t *tb,
+                         const char *target_nick, bool irc_only, const char *format,
+                         va_list args, char *command_part, size_t cp_size) {
   if (!tb || !tb->has_pub || tb->uuid[0] == '\0') {
     log_message(L_DEBUG, state,
                 "[BOT-COMM] Cannot send to %s: no public key on file\n",
@@ -317,11 +319,10 @@ static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
     return;
   }
 
-  char command_part[256];
-  int vn = vusnprintf(command_part, sizeof(command_part), format, args);
-  if (vn < 0 || vn >= (int)sizeof(command_part)) {
+  int vn = vusnprintf(command_part, cp_size, format, args);
+  if (vn < 0 || vn >= (int)cp_size) {
     log_message(L_INFO, state, "[BOT-COMM] Command to %s too long (over %d bytes); not sent\n",
-                target_nick, (int)sizeof(command_part) - 1);
+                target_nick, (int)cp_size - 1);
     return;
   }
 
@@ -362,8 +363,8 @@ static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
   bool sent_via_hub = false;
   if (!irc_only && state->hub_connected && state->hub_authenticated && state->hub_fd != -1 &&
       hub_client_bot_on_hub(state, tb->uuid)) {
-    log_message(L_DEBUG, state, "[BOT-COMM] Relaying %s to %s via hub\n",
-                command_part, target_nick);
+    log_message(L_DEBUG, state, "[BOT-COMM] Relaying %.*s to %s via hub\n",
+                (int)strcspn(command_part, " "), command_part, target_nick);
     sent_via_hub = hub_client_relay_bot_command(state, tb->uuid, line);
   }
   if (!sent_via_hub) {
@@ -376,10 +377,23 @@ static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
                   target_nick, ll, B2_PRIVMSG_MAX);
       return;
     }
-    log_message(L_DEBUG, state, "[BOT-COMM] Sending ~B2 PRIVMSG to %s: %s\n",
-                target_nick, command_part);
+    log_message(L_DEBUG, state, "[BOT-COMM] Sending ~B2 PRIVMSG to %s: %.*s\n",
+                target_nick, (int)strcspn(command_part, " "), command_part);
     irc_printf(state, "PRIVMSG %s :%s\r\n", target_nick, line);
   }
+}
+
+static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
+                     const char *target_nick, bool irc_only, const char *format,
+                     va_list args)
+    __attribute__((format(printf, 5, 0)));
+static void b2_vsend(bot_state_t *state, const trusted_bot_t *tb,
+                     const char *target_nick, bool irc_only, const char *format,
+                     va_list args) {
+  char command_part[256];
+  b2_vsend_buf(state, tb, target_nick, irc_only, format, args, command_part,
+               sizeof(command_part));
+  secure_wipe(command_part, sizeof(command_part));
 }
 
 /* Send to a trusted bot addressed by nick (its mask's nick part). */

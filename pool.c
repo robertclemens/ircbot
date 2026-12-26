@@ -25,11 +25,62 @@ static pool_entry_t *pool_find(bot_state_t *state, const char *uuid) {
   return NULL;
 }
 
+/* ---- J| / j| (2.5.7): a server's TLS setting ----------------------------- */
+
+static pool_tlsrec_t *tlsrec_find(pool_tlsrec_t *a, int n, const char *uuid) {
+  for (int i = 0; i < n; i++)
+    if (strcmp(a[i].t.uuid, uuid) == 0) return &a[i];
+  return NULL;
+}
+
+static const pool_tlsrec_t *tlsrec_cfind(const pool_tlsrec_t *a, int n, const char *uuid) {
+  for (int i = 0; i < n; i++)
+    if (strcmp(a[i].t.uuid, uuid) == 0) return &a[i];
+  return NULL;
+}
+
+static bool tlsrec_put(pool_tlsrec_t *a, int *n, int cap, const pool_tls_t *t, time_t ts,
+                       bool newer_only) {
+  pool_tlsrec_t *e = tlsrec_find(a, *n, t->uuid);
+  if (e) {
+    if (newer_only ? ts < e->ts : false) return true;
+  } else {
+    if (*n >= cap) return false;
+    e = &a[(*n)++];
+  }
+  e->t = *t;
+  e->ts = ts;
+  return true;
+}
+
 void pool_clear(bot_state_t *state) {
+  state->pool_tls_count = 0;
   state->pool_count = 0;
   memset(&state->pool_net, 0, sizeof(state->pool_net));
   state->pool_net_ts = 0;
   state->pool_known = false;
+}
+
+/* 2026-12-23: a config from a 2.5.6 hub has N|/S| but never J|, so replacing the
+ * pool must not empty the cached TLS settings: keep_begin saves them, keep_end
+ * puts back those of servers still in the pool (never over a J| that arrived). */
+static pool_tlsrec_t g_tls_keep[MAX_POOL_SERVERS + MAX_POOL_TOMBS];
+static int g_tls_keep_n;
+
+void pool_tls_keep_begin(const bot_state_t *state) {
+  g_tls_keep_n = state->pool_tls_count;
+  memcpy(g_tls_keep, state->pool_tls, sizeof(pool_tlsrec_t) * (size_t)g_tls_keep_n);
+}
+
+void pool_tls_keep_end(bot_state_t *state) {
+  for (int i = 0; i < g_tls_keep_n; i++) {
+    const pool_entry_t *e = pool_find(state, g_tls_keep[i].t.uuid);
+    if (!e || e->s.deleted) continue;
+    if (tlsrec_find(state->pool_tls, state->pool_tls_count, g_tls_keep[i].t.uuid)) continue;
+    if (state->pool_tls_count >= MAX_POOL_SERVERS + MAX_POOL_TOMBS) break;
+    state->pool_tls[state->pool_tls_count++] = g_tls_keep[i];
+  }
+  g_tls_keep_n = 0;
 }
 
 /* "<value>|<ts>": the value and the stamp; false without a stamp. */
@@ -75,6 +126,13 @@ bool pool_ingest_line(bot_state_t *state, char tag, const char *data) {
     state->pool_known = true;
     return true;
   }
+  if (tag == 'J') {
+    /* a newer or equal stamp replaces: the hub already settled any tie */
+    pool_tls_t t;
+    if (!pool_tls_parse(value, &t)) return false;
+    return tlsrec_put(state->pool_tls, &state->pool_tls_count, MAX_POOL_SERVERS + MAX_POOL_TOMBS,
+                      &t, ts, true);
+  }
   if (tag != 'S') return false;
   pool_srv_t s;
   if (!pool_srv_parse(value, &s)) return false;
@@ -88,6 +146,17 @@ bool pool_ingest_line(bot_state_t *state, char tag, const char *data) {
   e->s = s;
   e->ts = ts;
   return true;
+}
+
+/* j|<J value>|<ts> (.cnf only): the setting of a local server (hubless, or a
+ * hub's dormant s| list), keyed by the derived uuid of host:port. */
+bool pool_local_tls_ingest(bot_state_t *state, const char *data) {
+  static char value[POOL_J_LINE_MAX];
+  time_t ts;
+  if (!split_ts(data, value, sizeof(value), &ts)) return false;
+  pool_tls_t t;
+  if (!pool_tls_parse(value, &t)) return false;
+  return tlsrec_put(state->local_tls, &state->local_tls_count, MAX_SERVERS, &t, ts, false);
 }
 
 /* I| / U| (2.5.7 PL-2, HP-1): computed by this link's hub, kept in memory
@@ -151,6 +220,18 @@ int pool_format_lines(const bot_state_t *state, char *buf, size_t cap) {
     int w = usnprintf(buf + off, cap - off, "S|%s|%lld\n", v, (long long)state->pool[i].ts);
     if (w < 0 || (size_t)w >= cap - off) return -1;
     off += (size_t)w;
+  }
+  for (int pass = 0; pass < 2; pass++) {
+    const pool_tlsrec_t *a = pass == 0 ? state->pool_tls : state->local_tls;
+    int n = pass == 0 ? state->pool_tls_count : state->local_tls_count;
+    for (int i = 0; i < n; i++) {
+      char jv[POOL_J_LINE_MAX];
+      if (pool_tls_format(&a[i].t, jv, sizeof(jv)) < 0) return -1;
+      int w = usnprintf(buf + off, cap - off, "%c|%s|%lld\n", pass == 0 ? 'J' : 'j', jv,
+                        (long long)a[i].ts);
+      if (w < 0 || (size_t)w >= cap - off) return -1;
+      off += (size_t)w;
+    }
   }
   if (state->pool_order_known) {
     static char ov[POOL_R_LINE_MAX];
@@ -475,7 +556,7 @@ static bool pool_offer_local(bot_state_t *state) {
   }
   /* Every local s| as an S| add stamped 0: it loses to anything a hub holds,
    * a deleted server above all (plan D15); the hub stamps an unknown one. */
-  static char lines[MAX_SERVERS * POOL_S_LINE_MAX];
+  static char lines[MAX_SERVERS * (POOL_S_LINE_MAX + POOL_J_LINE_MAX)];
   size_t off = 0;
   int sent = 0;
   for (int i = 0; i < state->local_server_count; i++) {
@@ -496,6 +577,17 @@ static bool pool_offer_local(bot_state_t *state) {
     if (w < 0 || (size_t)w >= sizeof(lines) - off) break;
     off += (size_t)w;
     sent++;
+    /* its setting rides with it, stamped 0: the hub takes it only when it
+     * holds no record for this server at all */
+    const pool_tlsrec_t *lt = tlsrec_cfind(state->local_tls, state->local_tls_count, s.uuid);
+    if (lt) {
+      char jv[POOL_J_LINE_MAX];
+      if (pool_tls_format(&lt->t, jv, sizeof(jv)) >= 0) {
+        w = usnprintf(lines + off, sizeof(lines) - off, "J|%s|0\n", jv);
+        if (w < 0 || (size_t)w >= sizeof(lines) - off) break;
+        off += (size_t)w;
+      }
+    }
   }
   /* In frames of at most POOL_PUSH_CHUNK, split at line boundaries: the hub
    * reads one push into a MAX_BUFFER work buffer, and nothing may be cut. */
@@ -523,6 +615,33 @@ void pool_after_hub_config(bot_state_t *state) {
   if (!state->pool_hub_seen || !state->hub_authenticated) return;
   if (!state->pool_migrated && !pool_offer_local(state)) return;
   pool_purge_local(state);
+}
+
+/* True when a server of the local list has this TLS-record uuid. */
+static bool local_tls_listed(const bot_state_t *state, const char *uuid) {
+  for (int j = 0; j < state->local_server_count; j++) {
+    pool_srv_t ls;
+    memset(&ls, 0, sizeof(ls));
+    char u[POOL_UUID_LEN + 1];
+    if (pool_hostport_parse(state->local_servers[j], ls.host, sizeof(ls.host), &ls.port) &&
+        pool_srv_uuid(POOL_DEFAULT_NET, ls.host, ls.port, u) && strcmp(u, uuid) == 0)
+      return true;
+  }
+  return false;
+}
+
+/* A full table: a dormant record (of a server no longer listed) makes room for the
+ * record of `uuid`, so a `verify` of a kept server is never lost. */
+static void local_tls_room(bot_state_t *state, const char *uuid) {
+  if (state->local_tls_count < MAX_SERVERS || tlsrec_cfind(state->local_tls, state->local_tls_count, uuid))
+    return;
+  for (int k = 0; k < state->local_tls_count; k++) {
+    if (local_tls_listed(state, state->local_tls[k].t.uuid)) continue;
+    memmove(&state->local_tls[k], &state->local_tls[k + 1],
+            (size_t)(state->local_tls_count - k - 1) * sizeof(state->local_tls[0]));
+    state->local_tls_count--;
+    break;
+  }
 }
 
 void pool_go_hubless(bot_state_t *state) {
@@ -560,11 +679,129 @@ void pool_go_hubless(bot_state_t *state) {
   state->local_servers[state->local_server_count] = NULL;
   /* The pool is the hub's; without one it has nothing to keep it current.
    * N| stays: it is the network check standalone too. */
+  /* the hub's settings stay with the servers (an unset one keeps its
+   * "checking" default on 6697 and its warning) */
+  for (int i = 0; i < state->pool_tls_count; i++) {
+    if (state->pool_tls[i].t.deleted) continue;
+    if (!local_tls_listed(state, state->pool_tls[i].t.uuid)) continue;
+    local_tls_room(state, state->pool_tls[i].t.uuid);
+    pool_tlsrec_t c = state->pool_tls[i];
+    c.ts = lww_next_ts(0);
+    tlsrec_put(state->local_tls, &state->local_tls_count, MAX_SERVERS, &c.t, c.ts, false);
+  }
+  state->pool_tls_count = 0;
   state->pool_count = 0;
   state->pool_migrated = false;
   log_message(L_INFO, state, "[POOL] Hubless: pool -> %d local server%s\n",
               state->local_server_count, state->local_server_count == 1 ? "" : "s");
   servers_rebuild(state);
+}
+
+/* ---- the TLS setting of a dial slot (2.5.7) ------------------------------ */
+
+/* The record for slot idx: a pool entry's by its uuid, a local server's by the
+ * uuid derived from host:port; the hub's record wins over a local one. */
+void pool_slot_tls(const bot_state_t *state, int idx, const char *host, int port,
+                   slot_tls_t *out) {
+  memset(out, 0, sizeof(*out));
+  char uuid[POOL_UUID_LEN + 1] = "";
+  bool listed = idx >= 0 && idx < state->server_count;
+  if (listed && state->dial_uuid[idx][0]) {
+    usnprintf(uuid, sizeof(uuid), "%s", state->dial_uuid[idx]);
+  } else if (host && pool_srv_uuid(POOL_DEFAULT_NET, host, port, uuid)) {
+    /* a host name or a bracketed literal, as passed */
+  } else if (listed && state->server_list[idx]) {
+    /* a local slot dialed or shown with its brackets taken off ("2001:db8::1"):
+     * the setting is stored under the uuid of the listed text "[v6]:port"
+     * (2026-12-23 #3) */
+    uuid[0] = '\0';
+    char lh[POOL_HOST_MAX + 1];
+    int lp = 0;
+    if (!pool_hostport_parse(state->server_list[idx], lh, sizeof(lh), &lp) ||
+        !pool_srv_uuid(POOL_DEFAULT_NET, lh, lp, uuid)) {
+      /* a setting that cannot be looked up is never "off" or "checking" */
+      out->have = true;
+      out->mode = POOL_TLS_VERIFY;
+      return;
+    }
+  } else if (host && host[0] != '[' && strchr(host, ':')) {
+    char bh[POOL_HOST_MAX + 3];
+    usnprintf(bh, sizeof(bh), "[%s]", host); /* a one-off IPv6 literal, brackets stripped */
+    if (!pool_srv_uuid(POOL_DEFAULT_NET, bh, port, uuid)) uuid[0] = '\0';
+  } else {
+    uuid[0] = '\0';
+  }
+  const pool_tlsrec_t *r = NULL;
+  if (uuid[0]) {
+    r = tlsrec_cfind(state->pool_tls, state->pool_tls_count, uuid);
+    if (r && r->t.deleted) r = NULL;
+    if (!r) {
+      r = tlsrec_cfind(state->local_tls, state->local_tls_count, uuid);
+      if (r && r->t.deleted) r = NULL;
+    }
+  }
+  if (r) {
+    out->have = true;
+    out->mode = r->t.mode;
+    out->by_auto = r->t.by_auto;
+    return;
+  }
+  /* no record: a server older than 2.5.7.  On the TLS default port it is
+   * "checking" (TLS, any certificate, the result reported); elsewhere off */
+  if (port == POOL_TLS_DEFAULT_PORT) {
+    out->checking = true;
+    out->mode = POOL_TLS_NOVERIFY;
+  } else {
+    out->mode = POOL_TLS_OFF;
+  }
+}
+
+/* A small number that changes with the setting a dial slot has (never 0). */
+unsigned char pool_tls_sig(const slot_tls_t *t) {
+  return (unsigned char)(1 + (int)t->mode + 4 * (t->checking ? 1 : 0) + 8 * (t->have ? 1 : 0) +
+                         16 * (t->by_auto ? 1 : 0));
+}
+
+const char *pool_slot_tls_word(const slot_tls_t *t) {
+  if (t->checking) return "checking";
+  return pool_tls_mode_name(t->mode);
+}
+
+/* A certificate-check result to the hub (CMD_SERVER_REPORT, kinds tlsok /
+ * tlsbad / tlsnoca / tlserr / tlsneeds), for the pool entry the bot dialed.
+ * Network empty; the detail is clean printable text (pool_tls_detail_format). */
+static struct {
+  char entry[POOL_UUID_LEN + 1]; /* "" = none */
+  char payload[POOL_UUID_LEN + 24 + POOL_TLS_DETAIL_MAX + 8];
+  bool sent;                     /* this hub link has it */
+} g_tls_last;                    /* the last handshake's result, for the next hub link */
+
+void tls_report(bot_state_t *state, const char *entry_uuid, const char *kind, const char *reason,
+                const char *names) {
+  if (!entry_uuid || !entry_uuid[0] || state->hub_count == 0 || !pool_tls_kind_ok(kind)) return;
+  char detail[POOL_TLS_DETAIL_MAX + 1];
+  if (pool_tls_detail_format(reason ? reason : "", names ? names : "", detail, sizeof(detail)) < 0)
+    detail[0] = '\0';
+  char payload[POOL_UUID_LEN + 24 + POOL_TLS_DETAIL_MAX + 8];
+  usnprintf(payload, sizeof(payload), "%s|%s||%s", entry_uuid, kind, detail);
+  bool sent = hub_client_send_server_report(state, payload);
+  if (strcmp(kind, "tlsneeds") != 0) {
+    usnprintf(g_tls_last.entry, sizeof(g_tls_last.entry), "%s", entry_uuid);
+    usnprintf(g_tls_last.payload, sizeof(g_tls_last.payload), "%s", payload);
+    g_tls_last.sent = sent;
+  }
+}
+
+/* A new hub link: the hub (restarted, or another one) keeps check results in
+ * memory only, and the bot may have dialed while no hub was up. */
+void tls_report_hub_down(void) { g_tls_last.sent = false; }
+
+/* Say it again while the bot is still on that server. */
+static void tls_report_resend(bot_state_t *state) {
+  if (g_tls_last.sent || !g_tls_last.entry[0] || !state->is_ssl ||
+      strcmp(state->irc_link, "up") != 0 || strcmp(state->irc_link_entry, g_tls_last.entry) != 0)
+    return;
+  g_tls_last.sent = hub_client_send_server_report(state, g_tls_last.payload);
 }
 
 /* ---- +server / -server ------------------------------------------------ */
@@ -612,7 +849,56 @@ static bool push_entry(bot_state_t *state, const pool_entry_t *e) {
   return w > 0 && (size_t)w < sizeof(line) && hub_client_push_lines(state, line, (size_t)w);
 }
 
+/* False when the setting could not be stored (a bad name, or no room). */
+static bool local_tls_set(bot_state_t *state, const char *host, int port, pool_tlsmode_t mode) {
+  pool_tls_t t;
+  memset(&t, 0, sizeof(t));
+  if (!pool_srv_uuid(POOL_DEFAULT_NET, host, port, t.uuid)) return false;
+  t.mode = mode;
+  local_tls_room(state, t.uuid);
+  pool_tlsrec_t *e = tlsrec_find(state->local_tls, state->local_tls_count, t.uuid);
+  time_t prev = e ? e->ts : 0;
+  return tlsrec_put(state->local_tls, &state->local_tls_count, MAX_SERVERS, &t, lww_next_ts(prev), false);
+}
+
+static void local_tls_drop(bot_state_t *state, const char *host, int port) {
+  char uuid[POOL_UUID_LEN + 1];
+  if (!pool_srv_uuid(POOL_DEFAULT_NET, host, port, uuid)) return;
+  for (int i = 0; i < state->local_tls_count; i++)
+    if (strcmp(state->local_tls[i].t.uuid, uuid) == 0) {
+      state->local_tls[i] = state->local_tls[--state->local_tls_count];
+      return;
+    }
+}
+
+/* The wizard's / hubless local server: its setting as typed (NULL = off), always recorded. */
+bool pool_local_tls_set_word(bot_state_t *state, const char *hostport, const char *word) {
+  pool_srv_t s;
+  memset(&s, 0, sizeof(s));
+  pool_tlsmode_t mode = POOL_TLS_OFF;
+  if (!pool_hostport_parse(hostport, s.host, sizeof(s.host), &s.port)) return false;
+  if (word && *word && !pool_tls_mode_parse(word, &mode)) return false;
+  return local_tls_set(state, s.host, s.port, mode);
+}
+
+static bool push_tls(bot_state_t *state, const pool_tls_t *t, time_t ts) {
+  char v[POOL_J_LINE_MAX], line[POOL_J_LINE_MAX + 32];
+  if (pool_tls_format(t, v, sizeof(v)) < 0) return false;
+  int w = usnprintf(line, sizeof(line), "J|%s|%lld\n", v, (long long)ts);
+  return w > 0 && (size_t)w < sizeof(line) && hub_client_push_lines(state, line, (size_t)w);
+}
+
 bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t errcap) {
+  return servers_add_tls(state, hostport, NULL, err, errcap);
+}
+
+bool servers_add_tls(bot_state_t *state, const char *hostport, const char *tls, char *err,
+                     size_t errcap) {
+  pool_tlsmode_t mode = POOL_TLS_OFF;
+  if (tls && !pool_tls_mode_parse(tls, &mode)) {
+    usnprintf(err, errcap, "'%s' is not verify, noverify or off", tls);
+    return false;
+  }
   pool_srv_t s;
   memset(&s, 0, sizeof(s));
   if (!pool_hostport_parse(hostport, s.host, sizeof(s.host), &s.port)) {
@@ -621,8 +907,18 @@ bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t err
   }
   if (state->hub_count == 0) {
     if (local_find(state, hostport)) {
-      usnprintf(err, errcap, "'%s' is already listed", hostport);
-      return false;
+      if (!tls) {
+        usnprintf(err, errcap, "'%s' is already listed", hostport);
+        return false;
+      }
+      /* a TLS word on a listed server sets its setting (the TLS alert's hint) */
+      if (!local_tls_set(state, s.host, s.port, mode)) {
+        usnprintf(err, errcap, "the TLS settings table is full");
+        return false;
+      }
+      pool_changed(state); /* also releases a hold set under the old setting (BB-6) */
+      config_write_with_state_pass(state);
+      return true;
     }
     if (state->local_server_count >= MAX_SERVERS) {
       usnprintf(err, errcap, "the server list is full (%d)", MAX_SERVERS);
@@ -630,6 +926,12 @@ bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t err
     }
     char *d = strdup(hostport);
     if (!d) { usnprintf(err, errcap, "out of memory"); return false; }
+    /* always written: no setting typed = plain text, 6697 included */
+    if (!local_tls_set(state, s.host, s.port, mode)) {
+      free(d);
+      usnprintf(err, errcap, "the TLS settings table is full");
+      return false;
+    }
     state->local_servers[state->local_server_count++] = d;
     state->local_servers[state->local_server_count] = NULL;
     servers_rebuild(state);
@@ -663,6 +965,22 @@ bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t err
     usnprintf(err, errcap, "could not send it to the hub");
     return false;
   }
+  {
+    /* the setting follows the entry (S| then J|); the hub keeps it only when
+     * it holds no live record, and says so by its next config */
+    pool_tls_t t;
+    memset(&t, 0, sizeof(t));
+    usnprintf(t.uuid, sizeof(t.uuid), "%s", s.uuid);
+    t.mode = mode;
+    pool_tlsrec_t *old = tlsrec_find(state->pool_tls, state->pool_tls_count, s.uuid);
+    time_t jts = lww_next_ts(old ? old->ts : 0);
+    if (!push_tls(state, &t, jts)) {
+      usnprintf(err, errcap, "could not send it to the hub");
+      return false;
+    }
+    tlsrec_put(state->pool_tls, &state->pool_tls_count, MAX_POOL_SERVERS + MAX_POOL_TOMBS, &t, jts,
+               false);
+  }
   if (!e) e = &state->pool[state->pool_count++];
   *e = next;
   servers_rebuild(state);
@@ -678,6 +996,12 @@ bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap)
       for (int j = i; j < state->local_server_count - 1; j++)
         state->local_servers[j] = state->local_servers[j + 1];
       state->local_servers[--state->local_server_count] = NULL;
+      {
+        pool_srv_t ls;
+        memset(&ls, 0, sizeof(ls));
+        if (pool_hostport_parse(what, ls.host, sizeof(ls.host), &ls.port))
+          local_tls_drop(state, ls.host, ls.port);
+      }
       servers_rebuild(state);
       config_write_with_state_pass(state);
       return true;
@@ -725,6 +1049,24 @@ void pool_changed(bot_state_t *state) {
     if (state->server_blocks[i].kind == SB_WRONG_NET)
       memset(&state->server_blocks[i], 0, sizeof(server_block_t));
   servers_rebuild(state);
+  /* 2026-12-23 #8: a TLS hold belongs to the setting it was set under.  A slot
+   * whose setting changed (the admin corrected tls=) is released; every other
+   * hold, and the other fields of this one, stay. */
+  for (int i = 0; i < state->server_count; i++) {
+    server_block_t *b = &state->server_blocks[i];
+    if (b->kind != SB_TLS && b->kind != SB_NEEDS_TLS) continue;
+    char h[POOL_HOST_MAX + 1];
+    int p = 0;
+    if (!pool_hostport_parse(state->server_list[i], h, sizeof(h), &p)) continue;
+    slot_tls_t now;
+    pool_slot_tls(state, i, h, p, &now);
+    if (pool_tls_sig(&now) == b->tls_sig) continue;
+    b->kind = SB_NONE;
+    b->until = 0;
+    b->strikes = 0;
+    b->reason[0] = '\0';
+    b->tls_sig = 0;
+  }
 }
 
 /* ---- the NETWORK= check (plan §5.4) ----------------------------------- */
@@ -739,7 +1081,7 @@ bool netcheck_passed(const bot_state_t *state) { return state->net_check == 2; }
 /* The server's own 004 name as a report field: a hostname's bytes only
  * ([A-Za-z0-9.-_]), never a '|' or ',' that would shift the hub's fields
  * (2.5.5 A3).  Anything else is sent empty (the hub shows the entry's host). */
-static bool server_name_ok(const char *s) {
+bool server_name_ok(const char *s) {
   if (!s || strlen(s) > 255) return false;
   for (const char *p = s; *p; p++)
     if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
@@ -1084,7 +1426,10 @@ void pool_link_note(bot_state_t *state, const char *link, const char *entry) {
   link_send(state);
 }
 
-void pool_link_resend(bot_state_t *state) { link_send(state); }
+void pool_link_resend(bot_state_t *state) {
+  link_send(state);
+  tls_report_resend(state);
+}
 
 /* ---- the pick: the order, held slots out, the pace gap ------------------ */
 
@@ -1114,6 +1459,21 @@ int pool_pick_slot(bot_state_t *state, time_t now, time_t *soonest) {
     return i;
   }
   return lagging;
+}
+
+/* The next free slot of the bot's own order after the one it is on, skipping
+ * held servers and wrapping back to the first at the end; -1 = none (BB-7). */
+int pool_next_slot(const bot_state_t *state, time_t now) {
+  int n = state->server_count;
+  if (n < 2 || state->irc_server_idx < 0 || state->irc_server_idx >= n) return -1;
+  for (int k = 1; k < n; k++) {
+    int i = (state->irc_server_idx + k) % n;
+    const server_block_t *b = &state->server_blocks[i];
+    if (b->kind == SB_BANNED_PERM) continue;
+    if (b->kind != SB_NONE && b->until > now) continue;
+    return i;
+  }
+  return -1;
 }
 
 /* Why this dial is not slot 0, the first server of the order (2.5.5,

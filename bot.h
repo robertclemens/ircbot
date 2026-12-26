@@ -17,6 +17,15 @@
 #include <sys/socket.h>
 #include <time.h>
 
+#ifdef IRC_TEST_HOOKS
+/* 2.5.7 test hook (bot.c): the testnet steps a bot's wall clock by writing
+ * seconds to .ircbot.test_clock in its directory.  Every time() of the bot
+ * then reads the stepped clock, as an NTP step or a VM resume would.  The
+ * monotonic clocks are not touched.  Never in a release build. */
+time_t bot_test_time(time_t *t);
+#define time(t) bot_test_time(t)
+#endif
+
 #include "pool_rec.h"   /* N| / S| server pool records (shared with irchub) */
 #include "field_codec.h" /* '|' in nick / channel / mask fields (plan H3) */
 
@@ -41,7 +50,7 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * way).  This is the version the bot reports in CMD_BOT_PRESENCE, and the
  * one every upgrade comparison is made against. */
 #ifndef BOT_VERSION
-#define BOT_VERSION "2.5.6"
+#define BOT_VERSION "2.5.7"
 #endif
 
 // Only edit this section
@@ -82,6 +91,9 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 /* How long a CMD_UPGRADE_PREPARE stays commitable.  A hub that stalls
  * mid-roll has to ask again rather than commit against a stale plan. */
 #define UPGRADE_PREPARE_TTL 900
+/* The absolute bound on one PREPARE (hub.h has the rule): a COMMIT this long
+ * after the PREPARE is refused whatever else holds. */
+#define UPGRADE_PREPARE_MAX 21600
 /* Updater transfer budgets (seconds).  A manifest read answered from the
  * event loop (a PREPARE check) gets the short one: the bot serves neither IRC
  * nor its hub link while curl blocks.  COMMIT's download gets the long one,
@@ -94,7 +106,8 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define UPGRADE_CONFIRM_SECS    300
 #define UPGRADE_FAILBACK_EXPIRY 1800
 #define UPGRADE_STAGE_BEAT   20    /* a node says it is staging this often */
-#define UPGRADE_STAGE_KEEP   900   /* a stage no COMMIT came for is removed */
+#define UPGRADE_STAGE_KEEP   UPGRADE_PREPARE_MAX /* a stage no COMMIT came for is removed: kept as long as
+                                    * its PREPARE can still be committed (M-12) */
 #define CRON_HELPER_TIMEOUT 60   /* a crontab edit that takes longer is killed */
 /* yes, silent, manual, no, busy, failed:<why>: the cap irchub reads (hub.h) */
 #define CRON_STATUS_MAX     31
@@ -129,10 +142,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define UPGRADE_OPS_WAIT 180
 /* The staged new binary's -selftest must finish within this many seconds. */
 #define UPGRADE_SELFTEST_SECS 15
-/* The oldest upgrade target: anything below 2.5.5 cannot link with a 2.5.6
- * hub (MESH_MIN_VERSION 2.5.5), and below 2.5.0 cannot read this config or
+/* The oldest upgrade target: anything below 2.5.6 cannot link with a 2.5.7
+ * hub (MESH_MIN_VERSION 2.5.6), and below 2.5.0 cannot read this config or
  * pass file (PBKDF2 600k since 2.5.0). */
-#define UPGRADE_TARGET_MIN "2.5.5"
+#define UPGRADE_TARGET_MIN "2.5.6"
 /* Config version line (irchub/docs/plans/2026-12-06_config_version_plan.md):
  * every config starts "cv|<product>|<writer>|<min_reader>" and config_load checks it
  * before any line is parsed.  CFG_READ_FLOOR is the oldest writer this build
@@ -140,7 +153,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
  * removal.  CFG_MIN_READER goes into every config this build writes and never
  * exceeds CFG_READ_FLOOR, so a build an upgrade fails back to reads it.
  * CFG_VERSION_LINE_SINCE: the first version that writes the line; a config
- * without one predates it and is refused once the floor reaches it. */
+ * without one predates it and is refused once the floor reaches it.
+ * 2.5.7 keeps CFG_READ_FLOOR at 2.5.5 on purpose: a 2.5.6 node writes the
+ * line only with its first config write after it starts (no write at load),
+ * so it can still hold a config without one when 2.5.7 replaces it. */
 #define CFG_READ_FLOOR "2.5.5"
 #define CFG_MIN_READER "2.5.5"
 #define CFG_VERSION_LINE_SINCE "2.5.6"
@@ -264,7 +280,10 @@ static inline bool fd_isset(int fd, const fd_set *set) {
 #define MAX_POOL_TOMBS      64
 #define POOL_RECORDS_MAX \
   ( MAX_NETWORKS * POOL_N_LINE_MAX + \
-    (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_S_LINE_MAX + POOL_R_LINE_MAX )
+    (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_S_LINE_MAX + \
+    (MAX_POOL_SERVERS + MAX_POOL_TOMBS) * POOL_J_LINE_MAX + /* 2.5.7: one J| per S| */ \
+    MAX_SERVERS * POOL_J_LINE_MAX + /* the local servers' j| settings (.cnf only) */ \
+    POOL_R_LINE_MAX )
 #define POOL_IDLE_WARN_EVERY 3600 /* s between "no usable server" warnings */
 
 /* IRC servers a bot holds: its local s| list (standalone) and its dial list
@@ -379,6 +398,7 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
  * flushes at most once every CONFIG_WRITE_DEBOUNCE_S seconds instead.
  * Mirrors irchub's hub.h:564 / hub_main.c:435. */
 #define CONFIG_WRITE_DEBOUNCE_S 5
+#define CONFIG_SAVE_RETRY_S 30  /* pause (monotonic) after a failed save, BA-2 */
 
 /* Passwordless admin/oper and bot-to-bot transport (irchub/docs/passwordless.md).
  * The labels are domain separators baked into signatures, KDF info and GCM
@@ -445,8 +465,11 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
  * is suppressed -- the keepalives themselves still run. */
 #define HIDEPINGPONG true
 #define OP_REQUEST_MIN_INTERVAL 5 // Minimum seconds between any OP-REQ sent by this bot
-#define MAX_CONFIG_SIZE                                                        \
-  (1024 * 1024) // Limit config file size to 1MB to provent OOM
+/* The saved file holds what the hub may push (MAX_CONFIG_PAYLOAD, derived from the
+ * ceilings: a flat 1 MB was lower than the ban ceiling alone, BA-3) plus this
+ * bot's own records (hubs, keys, local TLS table, ids) and the IV / tag. */
+#define CFG_LOCAL_SLACK (64 * 1024)
+#define MAX_CONFIG_SIZE (MAX_CONFIG_PAYLOAD + CFG_LOCAL_SLACK)
 #define MAX_HUB_KEY_SIZE  128  // 88 chars base64 + null + headroom (Curve25519)
 #define HUB_KEY_RAW_LEN   64  // 32-byte Ed25519 + 32-byte X25519
 #define COMBINED_KEY_B64  88  // base64 of 64-byte combined key
@@ -575,7 +598,7 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
 #define CMD_CHAN_PROBE_ACK 0x6E
 #define CMD_CHAN_DO        0x6F
 #define CMD_CHAN_DONE      0x70
-#define CHAN_DO_NICK_MAX   30   /* a nick the hub hands us, any network     */
+#define CHAN_DO_NICK_MAX   (MAX_MEMBER_NICK - 1) /* a nick the hub hands us: what the roster holds */
 /* 2.5.4 `channel who` (irchub docs/plans/2026-11-21_channel_who_plan.md):
  * election kind "who" -- any bot in the channel whose WHO list is complete
  * (315 seen) is ready, ops not needed.  The picked bot sends its view as
@@ -595,8 +618,9 @@ typedef struct { uint64_t nonce; time_t ts; } nonce_entry_t;
  * Mirrors irchub/hub.h. */
 #define CMD_SERVER_REPORT  0x86
 /* Bot -> hub, volatile, gated like CMD_SERVER_REPORT: the IRC link's state.
- *   <net_id>|<entry_uuid or ->|<connecting|up|down|idle>|<vs>
- * vs (servers the bot sees friends on, split detection) is empty until 2.5.5.
+ *   net|entry|link|network|why (link: connecting/up/down/idle).
+ * Entry may be empty or "-", and network and why may be empty, "-" or
+ * omitted (unknown network or no reason).
  * Mirrors irchub/hub.h. */
 #define CMD_BOT_IRC_LINK   0x96
 /* 0x85: reserved (an unreleased load view, replaced by the R| order). */
@@ -1054,6 +1078,8 @@ typedef struct {
 
 /* 005 (RPL_ISUPPORT) values this bot uses; reset on every disconnect. */
 #define ISUPPORT_MODES_DEFAULT 3
+#define CHANTYPES_DEFAULT "#&"
+#define CHANTYPES_MAX 16
 /* 005 CASEMAPPING: which characters the server folds in nicks and channel
  * names.  No token = rfc1459 (the RFC's own rule); rfc8265 / rfc7613
  * (Unicode, PRECIS) are taken as ascii, right for every ASCII nick. */
@@ -1078,6 +1104,7 @@ casemap_t irc_casemap(void);
 typedef struct {
   int  modes;                  /* MODES=: changes per MODE line */
   int  maxlist_b;              /* MAXLIST for 'b' (or MAXBANS), 0 = unknown */
+  char chantypes[CHANTYPES_MAX + 1]; /* CHANTYPES=; may be empty */
   char prefix_modes[9];        /* PREFIX=(ohv)@%+ -> "ohv" */
   char prefix_syms[9];         /*                    "@%+" */
   int  nicklen;                /* NICKLEN=, default 30 */
@@ -1449,8 +1476,14 @@ typedef enum {
   SB_BANNED,      /* banned, no length stated: escalating backoff */
   SB_BANNED_TEMP, /* banned for a length the server stated */
   SB_BANNED_PERM, /* server said permanent: never retried automatically */
-  SB_WRONG_NET    /* its NETWORK= is not this network's (pool.c netcheck) */
+  SB_WRONG_NET,   /* its NETWORK= is not this network's (pool.c netcheck) */
+  SB_TLS,         /* every address failed TLS (certificate refused under verify, handshake) */
+  SB_NEEDS_TLS    /* a plain connect got a TLS alert: the port expects TLS */
 } server_block_kind_t;
+#define TLS_HOLD_BASE       300   /* s a server whose TLS failed is skipped, doubling per strike */
+#define TLS_HOLD_MAX        3600
+#define NEEDS_TLS_HOLD      3600  /* s a TLS-only port is skipped after a plain connect met an alert */
+#define TLS_ADDR_MAX        8     /* TLS failures tried on one attempt (one name's addresses) */
 #define NETCHECK_WAIT       30    /* s after 001 to decide without 376/422 */
 #define WRONGNET_HOLD       3600  /* s a wrong-network server is skipped    */
 /* NETWORK= link proof (pool.c netproof_*): a server whose NETWORK= is not the
@@ -1469,6 +1502,20 @@ typedef struct {
   time_t ts;
 } pool_entry_t;
 
+/* One J| record (a server's TLS setting, 2.5.7) with its stamp. */
+typedef struct {
+  pool_tls_t t;
+  time_t ts;
+} pool_tlsrec_t;
+
+/* The TLS setting in force for a dial slot (pool.c pool_slot_tls). */
+typedef struct {
+  pool_tlsmode_t mode;   /* what the dial does (checking = noverify + report) */
+  bool checking;         /* no record, on the TLS default port: any certificate, result reported */
+  bool have;             /* a record said so */
+  bool by_auto;
+} slot_tls_t;
+
 /* Per-server hold, parallel to server_list[].  Runtime only (not in the
  * config): a restart, +server/-server, or 'jump <server>' clears it.  A
  * rebuild of the dial list (servers_rebuild) keeps each server's hold. */
@@ -1479,6 +1526,7 @@ typedef struct {
   char reason[IRC_REFUSAL_LEN]; /* what the server said, sanitized */
   time_t last_fail;             /* last attempt here that never reached 001 */
   time_t last_dial;             /* last attempt here (the R| pace gap)       */
+  unsigned char tls_sig;        /* SB_TLS / SB_NEEDS_TLS: the TLS setting the hold was set under (pool_tls_sig) */
 } server_block_t;
 #define POOL_FAIL_AVOID     120   /* s a slot that failed is passed over     */
 #define POOL_PUSH_CHUNK     8192  /* S| push frames split at line boundaries */
@@ -1505,6 +1553,13 @@ struct bot_state {
   /* The hub's server pool, cached in the .cnf (N|/S| lines). */
   pool_entry_t pool[MAX_POOL_SERVERS + MAX_POOL_TOMBS];
   int pool_count;
+  /* 2.5.7: the hub's J| records (cached in the .cnf as J|), replaced with
+   * the pool; and the local servers' settings (j| in the .cnf, keyed by the
+   * derived uuid of host:port), which a hub's pool never touches. */
+  pool_tlsrec_t pool_tls[MAX_POOL_SERVERS + MAX_POOL_TOMBS];
+  int pool_tls_count;
+  pool_tlsrec_t local_tls[MAX_SERVERS];
+  int local_tls_count;
   pool_net_t pool_net;          /* POOL_DEFAULT_NET's N| record           */
   time_t pool_net_ts;
   bool pool_known;              /* an N| has arrived: the hub keeps a pool */
@@ -1723,6 +1778,7 @@ struct bot_state {
   uint64_t hub_link_tx_ctr;
   uint64_t hub_link_rx_ctr;
   time_t last_hub_connect_attempt;
+  time_t hub_link_up_at;       /* when the TCP link of this hub dial came up (the handshake limits count from here) */
   int    hub_retry_delay;      /* s after last_hub_connect_attempt before the next dial */
   unsigned hub_tried;          /* bit i: hubs[i] dialed this round */
   int    hub_dial_idx;         /* hubs[] index of the dial / link, -1 = none */
@@ -1778,6 +1834,12 @@ struct bot_state {
   char   upgrade_target[64];
   char   upgrade_variant[8];
   time_t upgrade_prepared;
+  /* The last sign of life of that run (PREPARE, or a STAGE of the run) and
+   * the hub link (link_ord) it came over.  COMMIT is stale when the PREPARE is
+   * older than UPGRADE_PREPARE_MAX, or when the link changed and nothing
+   * renewed it for UPGRADE_PREPARE_TTL. */
+  time_t upgrade_alive;
+  uint64_t upgrade_link;
   /* 2.5.7 (review UT-4): the COMMIT of this id came with no staged build, so
    * the stage child is getting one ready; hub_client_stage_tick commits once
    * it is staged, or answers the hub when it fails.  The event loop never
@@ -1820,6 +1882,7 @@ struct bot_state {
   enf_recent_t enf_recent[ENF_RECENT];
   int    enf_recent_idx;
   time_t enf_last_minute;
+  unsigned enf_minutes;      /* minute sweeps run: the idle-clock clean-up is every 60th */
   /* botflood.c: ignore table, quiet mode, host and per-user windows. */
   ignore_ent_t ignores[MAX_IGNORES];
   long long    quiet_until_ms;    /* 0 / past = not quiet */
@@ -1901,9 +1964,13 @@ const char *config_refusal(void);
 bool config_load(bot_state_t *state, const char *password,
                  const char *filename);
 /* true when the file was written (a retired bot writes nothing: false) */
+bool server_name_ok(const char *s);     /* pool.c: a host name, no '|' or space (BA-4) */
 bool config_write(bot_state_t *state, const char *password);
+bool config_save_retry_due(void);       /* CONFIG_SAVE_RETRY_S passed since a failed save */
+unsigned config_save_failures(void);   /* failed saves so far (BA-2) */
+const char *config_save_why(void);      /* why the last save failed */
 unsigned long config_saves(void);
-void config_write_local(const bot_state_t *state, const char *password);
+bool config_write_local(const bot_state_t *state, const char *password);
 void config_key_forget(void);
 void config_notify_hub_if_changed(bot_state_t *state);
 chan_t *channel_add(bot_state_t *state, const char *name);
@@ -1936,6 +2003,8 @@ void channel_live_reset(chan_t *c);
 
 /* ---- chanlive.c: 005, live modes, ban lists (modes.md §5.4) ---- */
 void isupport_reset(bot_state_t *state);
+bool isupport_is_channel(const bot_state_t *state, const char *name);
+bool valid_new_user_name(const bot_state_t *state, const char *name);
 /* 005 parameters: "<me> TOKEN[=v] ... :are supported by this server". */
 void isupport_parse(bot_state_t *state, char *params);
 /* Does MODE letter `m` take an argument when set (adding) / cleared? */
@@ -2097,6 +2166,10 @@ void chanflood_event(bot_state_t *state, const char *chan, const char *nuh,
 bool chanflood_count_at(bot_state_t *state, chan_t *c, const char *nuh,
                         flood_kind_t kind, bool victim_auth, long long now_ms,
                         bool *auth_victim_out);
+void bot_clock_rebase(bot_state_t *state);              /* bot.c: the wall clock was set */
+void hub_client_clock_shift(long long d, time_t now);   /* hub_client.c statics of it */
+void irc_client_clock_shift(long long d, time_t now);   /* irc_client.c statics of it */
+void updater_clock_shift(long long d, time_t now);      /* utils.c: cron / tidy / stage timers */
 long long flood_now_ms(void); /* monotonic ms; time()-based on clock failure */
 int chan_roster_index(const chan_t *c, const char *nick); /* chanlive.c; -1 = absent */
 /* PRIVMSG / NOTICE to a channel: counts as chan, or ctcp for a non-ACTION CTCP. */
@@ -2489,6 +2562,7 @@ int pool_format_lines(const bot_state_t *state, char *buf, size_t cap);
 /* Rebuild server_list[] from the pool or the local list, keeping holds and
  * the live slot; logs once when a hub-managed bot has nothing to dial. */
 bool pool_local_fallback(const bot_state_t *state);
+int pool_next_slot(const bot_state_t *state, time_t now); /* BB-7: next free slot after the live one, wrapping; -1 none */
 void servers_rebuild(bot_state_t *state);
 /* After a hub config: the one-time migration of local s| into the pool. */
 void pool_after_hub_config(bot_state_t *state);
@@ -2497,7 +2571,24 @@ void pool_go_hubless(bot_state_t *state);
 /* Local list edits (standalone) and pool pushes (hub-managed).  On failure
  * `err` holds the reason for the admin. */
 bool pool_local_same(const char *a, const char *b);
+/* 2.5.7 TLS (J| / j|): the setting in force for dial slot `idx` (-1 = none:
+ * a `jump` to a host outside the pool), the log/`servers` word for it, the
+ * J| / j| lines for the .cnf, a hubless `+server host verify`, and the
+ * certificate-check reports to the hub. */
+void pool_slot_tls(const bot_state_t *state, int idx, const char *host, int port, slot_tls_t *out);
+const char *pool_slot_tls_word(const slot_tls_t *t);
+unsigned char pool_tls_sig(const slot_tls_t *t);
+void pool_tls_keep_begin(const bot_state_t *state);
+void pool_tls_keep_end(bot_state_t *state);
+bool pool_local_tls_ingest(bot_state_t *state, const char *data);
+bool pool_local_tls_set_word(bot_state_t *state, const char *hostport, const char *word);
+void tls_report(bot_state_t *state, const char *entry_uuid, const char *kind, const char *reason,
+                const char *names);
+void tls_report_hub_down(void);
 bool servers_add(bot_state_t *state, const char *hostport, char *err, size_t errcap);
+/* +server <host[:port]> [verify|noverify]: the setting typed with it (NULL = none: plain). */
+bool servers_add_tls(bot_state_t *state, const char *hostport, const char *tls, char *err,
+                     size_t errcap);
 bool servers_del(bot_state_t *state, const char *what, char *err, size_t errcap);
 /* The pool entry a dial slot came from, or NULL. */
 const pool_entry_t *pool_entry_of_slot(const bot_state_t *state, int slot);
@@ -2544,7 +2635,11 @@ void netproof_ok(bot_state_t *state, const char *nonce, const char *server, cons
  * every slot is held.  *soonest = the earliest hold to end. */
 int pool_pick_slot(bot_state_t *state, time_t now, time_t *soonest);
 void pool_dial_why(bot_state_t *state, int pick, bool once, int jumped, time_t now);
-void config_write_local_with_state_pass(bot_state_t *s);
+bool config_write_local_with_state_pass(bot_state_t *s);
+
+/* A hub refuses a replicated record stamped more than this many seconds ahead
+ * of its own clock (irchub hub.h LWW_MAX_FUTURE). */
+#define LWW_MAX_FUTURE 300
 
 /* Timestamp for changing an EXISTING replicated record: now, but always past
  * its previous stamp.  Hubs and bots accept only a strictly newer timestamp,

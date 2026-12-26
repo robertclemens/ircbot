@@ -131,6 +131,18 @@ HARDEN_LDFLAGS += -Wl,-z,noexecstack
 endif
 endif
 
+# The DNS resolver threads (bot_resolve.c).  Its own variable on the compile and
+# link lines, like WARNFLAGS and GC_LDFLAGS, so a CFLAGS/LDFLAGS given on the
+# command line (the release tooling's static build) keeps it.
+THREADFLAGS = -pthread
+
+# make TEST_HOOKS=1: compile in the IRC_TEST_HOOKS test hooks (the testnet's
+# builds: .ircbot.test_clock steps the bot's wall clock).  Never for a
+# release: mkreleases.py refuses a hooked binary.
+ifdef TEST_HOOKS
+CFLAGS += -DIRC_TEST_HOOKS
+endif
+
 # Add HAVE_CURL flag if curl support is enabled
 ifeq ($(USE_CURL),1)
 CFLAGS += -DHAVE_CURL
@@ -140,7 +152,7 @@ LDFLAGS += -lssl -lcrypto
 endif
 
 # Source files
-SRCS = main.c utf8_cut.c cli_fmt.c field_codec.c cfg_delta.c pool_rec.c pool.c elf_needs.c bot.c config.c channel.c hub_client.c irc_client.c irc_parser.c commands.c utils.c logging.c auth.c bot_comms.c crypto.c dcc.c sendq.c chanlive.c chancfg.c glob_overlap.c chanenf.c chanflood.c botflood.c chancmd.c access.c
+SRCS = main.c utf8_cut.c cli_fmt.c field_codec.c cfg_delta.c pool_rec.c pool.c elf_needs.c ca_certs.c bot_resolve.c bot.c config.c channel.c hub_client.c irc_client.c irc_parser.c commands.c utils.c logging.c auth.c bot_comms.c crypto.c dcc.c sendq.c chanlive.c chancfg.c glob_overlap.c chanenf.c chanflood.c botflood.c chancmd.c access.c
 
 # Object files
 OBJS = $(SRCS:.c=.o)
@@ -172,11 +184,11 @@ utils/bot-auth: utils/bot-auth.c
 	$(CC) $(CFLAGS) $(WARNFLAGS) $(HARDEN_CFLAGS) -o $@ utils/bot-auth.c -lcrypto $(GC_LDFLAGS) $(HARDEN_LDFLAGS)
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $(TARGET) $(OBJS) $(LDFLAGS) $(GC_LDFLAGS) $(HARDEN_LDFLAGS)
+	$(CC) $(CFLAGS) $(THREADFLAGS) -o $(TARGET) $(OBJS) $(LDFLAGS) $(GC_LDFLAGS) $(HARDEN_LDFLAGS)
 	@chmod 700 $(TARGET)
 
-%.o: %.c bot.h cfg_delta.h elf_needs.h pool_rec.h cli_fmt.h field_codec.h utf8_cut.h
-	$(CC) $(CFLAGS) $(WARNFLAGS) $(HARDEN_CFLAGS) -c $< -o $@
+%.o: %.c bot.h bot_resolve.h ca_certs.h cfg_delta.h elf_needs.h pool_rec.h cli_fmt.h field_codec.h utf8_cut.h
+	$(CC) $(CFLAGS) $(THREADFLAGS) $(WARNFLAGS) $(HARDEN_CFLAGS) -c $< -o $@
 
 clean:
 	rm -f $(OBJS) $(TARGET) utils/keygen utils/bot-auth

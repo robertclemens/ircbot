@@ -644,8 +644,9 @@ bool chancfg_bot_ban(bot_state_t *state, const char *chan, const char *mask,
   } else {
     if (expires <= now)
       return false; /* the hub takes only timed bot bans */
-    if (old && old->active && strcmp(old->setter, state->bot_uuid) != 0)
-      return false; /* never overwrite another setter's active ban (hub rule) */
+    if (old && old->active && strcmp(old->setter, state->bot_uuid) != 0 &&
+        (old->expires == 0 || old->expires > now))
+      return false; /* never overwrite another setter's live ban (hub rule); a run-out one may be */
     chan_t *c = (b.chan[0] == '#' || b.chan[0] == '&')
                     ? channel_find(state, b.chan) : NULL;
     long bt = chancfg_get(state, c, CS_BANTIME);

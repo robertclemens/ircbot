@@ -182,6 +182,91 @@ static bool make_room(bot_state_t *state, int lane) {
   return true;
 }
 
+/* What a protection line is about, as (mode letter, argument) pairs: a MODE
+ * line has one per mode letter without its sign and with its argument (`o a`,
+ * `h a`, `k key`, `l` without its value, `n`, `t`), a KICK has one pair, its
+ * nick.  Two lines are about the same thing when they share a channel and a
+ * pair; a packed `+ooo a b c` has three.  (BB-3) */
+#define SQ_PAIRS 16
+typedef struct {
+  size_t head;                 /* length of "VERB #chan" */
+  int n;
+  char let[SQ_PAIRS];
+  const char *arg[SQ_PAIRS];
+  size_t alen[SQ_PAIRS];
+} sq_about_t;
+
+static bool sq_word(const char *l, size_t n, size_t *i, const char **w, size_t *wl) {
+  while (*i < n && l[*i] == ' ') (*i)++;
+  if (*i >= n) return false;
+  *w = l + *i;
+  size_t s = *i;
+  while (*i < n && l[*i] != ' ') (*i)++;
+  *wl = *i - s;
+  return true;
+}
+
+static void sq_about(const char *l, size_t n, sq_about_t *o) {
+  size_t i = 0, wl = 0;
+  const char *w = NULL;
+  o->n = 0;
+  o->head = n;
+  if (!sq_word(l, n, &i, &w, &wl)) return;
+  bool is_mode = wl == 4 && strncmp(w, "MODE", 4) == 0;
+  if (!sq_word(l, n, &i, &w, &wl)) return;
+  o->head = (size_t)(w - l) + wl;
+  const char *ms;
+  size_t ml;
+  if (!sq_word(l, n, &i, &ms, &ml)) return;
+  if (!is_mode) {
+    o->let[0] = '\0';
+    o->arg[0] = ms;
+    o->alen[0] = ml;
+    o->n = 1;
+    return;
+  }
+  bool plus = true;
+  for (size_t k = 0; k < ml && o->n < SQ_PAIRS; k++) {
+    char c = ms[k];
+    if (c == '+' || c == '-') {
+      plus = c == '+';
+      continue;
+    }
+    const char *a = "";
+    size_t al = 0;
+    if (strchr("ovhbeIqak", c)) {
+      if (!sq_word(l, n, &i, &a, &al)) { a = ""; al = 0; }
+    } else if (c == 'l' && plus) {
+      const char *skip; /* the limit is replaced by the newest: not part of the subject */
+      size_t sl;
+      (void)sq_word(l, n, &i, &skip, &sl);
+    }
+    o->let[o->n] = c;
+    o->arg[o->n] = a;
+    o->alen[o->n] = al;
+    o->n++;
+  }
+  if (o->n == 0) { /* "MODE #c" alone */
+    o->let[0] = '\0';
+    o->arg[0] = "";
+    o->alen[0] = 0;
+    o->n = 1;
+  }
+}
+
+static bool sq_same_subject(const char *a, size_t an, const char *b, size_t bn) {
+  sq_about_t x, y;
+  sq_about(a, an, &x);
+  sq_about(b, bn, &y);
+  if (x.head != y.head || memcmp(a, b, x.head) != 0) return false;
+  for (int i = 0; i < x.n; i++)
+    for (int j = 0; j < y.n; j++)
+      if (x.let[i] == y.let[j] && x.alen[i] == y.alen[j] &&
+          memcmp(x.arg[i], y.arg[j], x.alen[i]) == 0)
+        return true;
+  return false;
+}
+
 int sendq_enqueue(bot_state_t *state, const char *line, int len) {
   if (!line || len < 2)
     return -1;
@@ -204,12 +289,17 @@ int sendq_enqueue(bot_state_t *state, const char *line, int len) {
     }
   }
   /* The sweep asks for the same KICK / MODE again while the first is still
-   * waiting for its turn: one copy in the queue is enough. */
+   * waiting for its turn: one copy in the queue is enough.  Only the NEWEST
+   * line for the same channel and subject counts: `+o a`, `-o a`, `+o a` must
+   * end as +o, so the third is not a copy of the first (BB-3). */
   if (lane == SENDQ_LANE_PROT) {
-    for (int i = 0; i < q->count[lane]; i++) {
+    for (int i = q->count[lane] - 1; i >= 0; i--) {
       const char *w = q->q[lane][(q->head[lane] + i) % MAX_SENDQ];
+      if (!sq_same_subject(w, strcspn(w, "\r"), line, (size_t)body))
+        continue;
       if (strncmp(w, line, (size_t)body) == 0 && w[body] == '\r')
         return len;
+      break;
     }
   }
   if (!make_room(state, lane)) {

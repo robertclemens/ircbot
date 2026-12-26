@@ -57,6 +57,8 @@ sudo apt install build-essential libssl-dev libcurl4-openssl-dev    # Debian / U
 sudo dnf install gcc make openssl-devel libcurl-devel                # Fedora / RHEL
 ```
 
+A CA list on the host, usually the package `ca-certificates`: for IRC servers with `verify` and for updates. No list is built in; without one the bot runs, but those two fail, and the log says so. `SSL_CERT_FILE=/path` names another file.
+
 ## Quick reference
 
 ```bash
@@ -88,6 +90,18 @@ kill $(cat .ircbot.pid)    # stop
    The bot makes its own keypair and prints its UUID and public key. Its private key never leaves the machine.
 2. **Register it** (hub-managed): `bot add <nick> <uuid> <pubkey>` in the hub console.
 3. **Start it**: `./ircbot`. Run one binary per bot, in a directory only you can write to.
+
+## TLS to IRC servers
+
+Every IRC server has its own setting, on any port:
+
+| Setting | |
+|---|---|
+| `verify` | TLS. The certificate must be valid and carry the server's name, or the bot does not connect |
+| `noverify` | TLS with any certificate; the result of the check is logged and shown on the hub |
+| `off` | plain text |
+
+A server added without a setting is `off`, **on port 6697 too**. Hub-managed: `server add <host[:port]> tls=verify|noverify` and `server set … tls=` in the hub console. Standalone: `+server <host[:port]> verify|noverify` on the bot; on a listed server it changes the setting. Servers from before 2.5.7 have none: on 6697 the bot uses TLS and reports what it finds, elsewhere plain text.
 
 ## Commanding the bot
 

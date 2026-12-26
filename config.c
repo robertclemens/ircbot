@@ -355,12 +355,16 @@ bool config_load(bot_state_t *state, const char *password,
                 filename, (unsigned)(cfg_st.st_mode & 0777));
   FILE *in_file = fopen(filename, "rb");
   if (!in_file) {
+    if (errno != ENOENT)
+      log_message(L_INFO, state, "[CFG] Failed to read %s: %s\n", filename, strerror(errno));
     return false;
   }
 
   unsigned char salt[SALT_SIZE];
   if (fread(salt, 1, sizeof(salt), in_file) != sizeof(salt)) {
-    log_message(L_INFO, state, "[CFG] Failed to read Salt from config.\n");
+    if (ferror(in_file))
+      log_message(L_INFO, state, "[CFG] Failed to read %s: %s\n", filename, strerror(errno));
+    else log_message(L_INFO, state, "[CFG] Failed to read Salt from config.\n");
     fclose(in_file);
     return false;
   }
@@ -369,7 +373,9 @@ bool config_load(bot_state_t *state, const char *password,
   unsigned char tag[GCM_TAG_LEN];
   if (fread(iv, 1, sizeof(iv), in_file) != sizeof(iv) ||
       fread(tag, 1, sizeof(tag), in_file) != sizeof(tag)) {
-    log_message(L_INFO, state, "[CFG] Failed to read IV/Tag from config.\n");
+    if (ferror(in_file))
+      log_message(L_INFO, state, "[CFG] Failed to read %s: %s\n", filename, strerror(errno));
+    else log_message(L_INFO, state, "[CFG] Failed to read IV/Tag from config.\n");
     fclose(in_file);
     return false;
   }
@@ -390,8 +396,9 @@ bool config_load(bot_state_t *state, const char *password,
     handle_fatal_error("malloc failed for ciphertext");
 
   if (fread(ciphertext, 1, (size_t)ciphertext_len, in_file) != (size_t)ciphertext_len) {
-    log_message(
-        L_INFO, state,
+    if (ferror(in_file))
+      log_message(L_INFO, state, "[CFG] Failed to read %s: %s\n", filename, strerror(errno));
+    else log_message(L_INFO, state,
         "[CFG] Error: Could not read the full contents of the config file.\n");
     fclose(in_file);
     free(ciphertext);
@@ -535,8 +542,14 @@ bool config_load(bot_state_t *state, const char *password,
       case 'N': /* N|/S|/R|: the hub's server pool and our order, cached (pool.c) */
       case 'S':
       case 'R':
+      case 'J': /* J|: the pool servers' TLS settings (2.5.7; a 2.5.6 bot skips the line) */
         if (!pool_ingest_line(state, type, data))
           log_message(L_INFO, state, "[CFG] Ignoring invalid %c| line\n", type);
+        break;
+
+      case 'j': /* j|: the local servers' TLS settings (2.5.7) */
+        if (!pool_local_tls_ingest(state, data))
+          log_message(L_INFO, state, "[CFG] Ignoring invalid j| line\n");
         break;
 
       case 'P': /* P|1: local s| already offered to the pool */
@@ -926,7 +939,27 @@ static void cfg_bad_record(const bot_state_t *state, const char *kind,
               "config NOT saved\n", kind, what);
 }
 
-static bool config_write_file(const bot_state_t *state, const char *password) {
+/* BA-2: why the last save failed, and how many have.  The messages below go to
+ * stderr as before (gone after daemonize), so the first failure of a run and
+ * the next success are also logged at INFO by config_write_file. */
+static char g_save_why[160];
+static unsigned g_save_failures;
+static bool g_save_failing;
+static long long g_save_retry_ms; /* monotonic: no retry before this */
+
+static void cfg_save_fail(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(g_save_why, sizeof(g_save_why), fmt, ap);
+  va_end(ap);
+  fprintf(stderr, "[CFG] %s\n", g_save_why);
+}
+
+bool config_save_retry_due(void) { return flood_now_ms() >= g_save_retry_ms; }
+unsigned config_save_failures(void) { return g_save_failures; }
+const char *config_save_why(void) { return g_save_why; }
+
+static bool config_write_file_do(const bot_state_t *state, const char *password) {
   if (state->retired) return false;   /* wiped on the hub's order: stays gone */
   if (strlen(password) >= MAX_PASS)
     return false;
@@ -1087,7 +1120,8 @@ static bool config_write_file(const bot_state_t *state, const char *password) {
         CFG_WRITE("h|%s|%s\n", state->hubs[i].addr, pb);
         free(pb);
       } else {
-        CFG_WRITE("h|%s\n", state->hubs[i].addr);
+        /* out of memory: a line without its key would drop the pin; keep the old file (BA-6) */
+        overflow = true;
       }
     } else {
       CFG_WRITE("h|%s\n", state->hubs[i].addr);
@@ -1116,8 +1150,7 @@ static bool config_write_file(const bot_state_t *state, const char *password) {
 #undef CFG_WRITE
 
   if (overflow) {
-    fprintf(stderr, "[CFG] Config exceeds %d bytes; NOT written (old config "
-                    "kept).\n", cap);
+    cfg_save_fail("config exceeds %d bytes; not written, old config kept", cap);
     secure_wipe(plaintext_overrides, (size_t)cap);
     return false;
   }
@@ -1143,7 +1176,7 @@ static bool config_write_file(const bot_state_t *state, const char *password) {
     if (key_ok) cfg_key_keep(salt, key);
   }
   if (!key_ok || RAND_bytes(iv, sizeof(iv)) != 1) {
-    fprintf(stderr, "[CFG] RNG/KDF failure; aborting config write.\n");
+    cfg_save_fail("RNG/KDF failure; config write aborted");
     secure_wipe(key, sizeof(key));
     secure_wipe(plaintext_overrides, (size_t)cap);
     return false;
@@ -1185,8 +1218,7 @@ static bool config_write_file(const bot_state_t *state, const char *password) {
   FILE *out_file = (tmp_fd >= 0) ? fdopen(tmp_fd, "wb") : NULL;
   if (!out_file) {
     if (tmp_fd >= 0) close(tmp_fd);
-    fprintf(stderr, "[CFG] Failed to open %s for writing: %s\n",
-            temp_file, strerror(errno));
+    cfg_save_fail("failed to open %s for writing: %s", temp_file, strerror(errno));
     free(ciphertext);
     return false;
   }
@@ -1203,20 +1235,41 @@ static bool config_write_file(const bot_state_t *state, const char *password) {
   free(ciphertext);
 
   if (!write_success) {
-    fprintf(stderr, "[CFG] Failed to write config, keeping old config intact\n");
+    cfg_save_fail("failed to write the config (%s); old config kept", strerror(errno));
     remove(temp_file);
     return false;
   }
 
   if (rename(temp_file, CONFIG_FILE) != 0) {
-    fprintf(stderr, "[CFG] Failed to rename %s to %s: %s\n",
-            temp_file, CONFIG_FILE, strerror(errno));
+    cfg_save_fail("failed to rename %s to %s: %s", temp_file, CONFIG_FILE, strerror(errno));
     remove(temp_file);
     return false;
   }
   (void)fsync_parent(CONFIG_FILE);
   g_config_saves++;
   return true;
+}
+
+/* One place for the outcome: INFO on the first failure and when saving works
+ * again; the caller keeps config_dirty and retries after the debounce. */
+static bool config_write_file(const bot_state_t *state, const char *password) {
+  if (state->retired) return false;
+  g_save_why[0] = '\0';
+  bool ok = config_write_file_do(state, password);
+  if (!ok && g_save_why[0] == '\0')
+    snprintf(g_save_why, sizeof(g_save_why), "the config was not written");
+  if (!ok && strlen(password) < MAX_PASS) {
+    g_save_failures++;
+    g_save_retry_ms = flood_now_ms() + CONFIG_SAVE_RETRY_S * 1000LL;
+    if (!g_save_failing)
+      log_message(L_INFO, state, "[CFG] The config could not be saved: %s; "
+                  "the change is kept in memory and saving is retried\n", g_save_why);
+    g_save_failing = true;
+  } else if (ok && g_save_failing) {
+    g_save_failing = false;
+    log_message(L_INFO, state, "[CFG] The config is saved again\n");
+  }
+  return ok;
 }
 
 bool config_write(bot_state_t *state, const char *password) {
@@ -1228,7 +1281,7 @@ bool config_write(bot_state_t *state, const char *password) {
 
 /* Save config to disk only — does NOT push to hub.
  * Use this when saving data received FROM the hub so we don't echo it back. */
-void config_write_local(const bot_state_t *state, const char *password) {
-  config_write_file(state, password);
+bool config_write_local(const bot_state_t *state, const char *password) {
+  return config_write_file(state, password);
 }
 

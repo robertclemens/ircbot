@@ -57,12 +57,16 @@ static chan_t *find_chan(bot_state_t *state, const char *nick, const char *name)
  * seen on IRC (channel.c), a c| line from the hub (hub_client.c) and a c|
  * line in the config file all pass it, so a stored key never holds the
  * field or line separators and is saved unescaped.  chan_key_valid also
- * takes "" (no key). */
-bool chan_key_valid(const char *k) { return k && (!k[0] || chancmd_key_ok(k)); }
+ * takes "" (no key) and one leading ':' that a 2.5.6 hub or file may hold
+ * (chan_key_refresh uses the key without it); chancmd_key_ok, where a person
+ * types a key, refuses it. */
+bool chan_key_valid(const char *k) {
+  return k && (!k[0] || chancmd_key_ok(k[0] == ':' ? k + 1 : k));
+}
 
 bool chancmd_key_ok(const char *k) {
   size_t n = strlen(k);
-  if (n == 0 || n >= MAX_KEY)
+  if (n == 0 || n >= MAX_KEY || k[0] == ':') /* ':' would be read as the parameter marker */
     return false;
   for (size_t i = 0; i < n; i++) {
     unsigned char ch = (unsigned char)k[i];

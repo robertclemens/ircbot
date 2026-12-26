@@ -20,6 +20,7 @@
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include "elf_needs.h"
+#include "ca_certs.h"
 #include "utf8_cut.h"
 #include <sys/wait.h>
 #include <signal.h>
@@ -49,11 +50,16 @@ void bot_set_startup_pass(bot_state_t *s, const char *pass) {
 /* Config writes read the kept copy in place (bot_set_startup_pass leaves it
  * NUL-terminated): no second plaintext copy on the stack per write. */
 bool config_write_with_state_pass(bot_state_t *s) {
-  return config_write(s, s->startup_password);
+  bool ok = config_write(s, s->startup_password);
+  if (!ok && !s->retired) s->config_dirty = true;
+  return ok;
 }
 
-void config_write_local_with_state_pass(bot_state_t *s) {
-  config_write_local(s, s->startup_password);
+/* A failed save keeps the change dirty: the main loop retries (BA-2). */
+bool config_write_local_with_state_pass(bot_state_t *s) {
+  bool ok = config_write_local(s, s->startup_password);
+  if (!ok && !s->retired) s->config_dirty = true;
+  return ok;
 }
 
 /* errno describes the cause only for a failed syscall/allocation; a caller
@@ -113,6 +119,7 @@ void updater_host_libc(char *out, size_t out_size) {
 #endif
 }
 
+#ifdef HAVE_CURL /* only the curl-based updater asks */
 /* The host's glibc version (the highest GLIBC_x.y its libc.so.6 defines,
  * read from that file's version table — elf_needs.c), or NULL when there is
  * none; asked once.  The same in a static and a glibc build, and in the Rust
@@ -126,6 +133,7 @@ static const char *host_glibc(void) {
   }
   return ver[0] ? ver : NULL;
 }
+#endif
 
 /* The variant this binary was built from.  The Rust twin answers "rs"; both
  * are wire- and config-compatible, so a node may be flipped either way. */
@@ -306,14 +314,24 @@ static const char *const FAILBACK_BODY[] = {
   "    if [ -n \"$h\" ] && kill -0 \"$h\" 2>/dev/null; then\n",
   "      i=$((i + 1)); [ \"$i\" -ge \"$2\" ] && return 1\n",
   "      sleep 1\n",
-  "    elif ( set -C; echo $$ >\"$1.take\" ) 2>/dev/null; then\n",
-  "      # Only the holder of $1.take clears a stale $1, and only while it still\n",
-  "      # names the dead holder it saw: two waiters can never both take over.\n",
+  "    elif { rm -f \"$1.tk$$\"; ( set -C; echo $$ >\"$1.tk$$\" ) 2>/dev/null; } &&\n",
+  "         [ -s \"$1.tk$$\" ] && ln \"$1.tk$$\" \"$1.take\" 2>/dev/null; then\n",
+  "      # $1.take is only ever linked in with its pid already written, so it is\n",
+  "      # never empty (a full disk fails the write, and no name appears).  Only its\n",
+  "      # holder clears a stale $1, and only while it still names the dead holder it\n",
+  "      # saw: two waiters can never both take over.\n",
+  "      rm -f \"$1.tk$$\"\n",
   "      [ \"$(cat \"$1\" 2>/dev/null)\" = \"$h\" ] && rm -f \"$1\"\n",
   "      rm -f \"$1.take\"\n",
   "    else\n",
+  "      rm -f \"$1.tk$$\"\n",
   "      t=$(cat \"$1.take\" 2>/dev/null)\n",
-  "      [ -n \"$t\" ] && ! kill -0 \"$t\" 2>/dev/null && rm -f \"$1.take\"\n",
+  "      # An empty .take can only be an older script's, left by a failed write: look\n",
+  "      # once more, then remove it.\n",
+  "      if [ -z \"$t\" ] && [ -e \"$1.take\" ]; then\n",
+  "        sleep 1; t=$(cat \"$1.take\" 2>/dev/null)\n",
+  "        [ -z \"$t\" ] && rm -f \"$1.take\"\n",
+  "      elif [ -n \"$t\" ] && ! kill -0 \"$t\" 2>/dev/null; then rm -f \"$1.take\"; fi\n",
   "      i=$((i + 1)); [ \"$i\" -ge \"$2\" ] && return 1\n",
   "      sleep 1\n",
   "    fi\n",
@@ -352,8 +370,14 @@ static const char *const FAILBACK_BODY[] = {
   "}\n",
   "cron_sweep() { # in out\n",
   "  sed -nE 's/.*# (ircbot|irchub):(production|failback):(\\/[^:]*):$/\\3/p' \"$1\" |\n",
-  "    while read -r dd; do [ -d \"$dd\" ] || printf ':%s:\\n' \"$dd\"; done >\"$2.dead\"\n",
-  "  if [ -s \"$2.dead\" ]; then grep -vF -f \"$2.dead\" \"$1\" >\"$2\"; else cp \"$1\" \"$2\"; fi\n",
+  "    while IFS= read -r dd; do [ -d \"$dd\" ] || printf ':%s:\\n' \"$dd\"; done >\"$2.dead\" || return 1\n",
+  "  if [ -s \"$2.dead\" ]; then\n",
+  "    grep -vF -f \"$2.dead\" \"$1\" >\"$2\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || return \"$gst\"\n",
+  "  else\n",
+  "    cp \"$1\" \"$2\" || return 1\n",
+  "  fi\n",
   "}\n",
   "cron_edit() { # add|remove|orphan tag line\n",
   "  command -v crontab >/dev/null 2>&1 || return 3\n",
@@ -368,16 +392,32 @@ static const char *const FAILBACK_BODY[] = {
   "  while [ \"$n\" -lt 3 ]; do\n",
   "    n=$((n + 1))\n",
   "    cron_read \"$T.cur\" || break\n",
-  "    if [ \"$1\" = remove ] && ! grep -qF \"$2\" \"$T.cur\"; then rc=0; break; fi\n",
+  "    if [ \"$1\" = remove ]; then\n",
+  "      grep -qF \"$2\" \"$T.cur\"\n",
+  "      gst=$?\n",
+  "      [ \"$gst\" -eq 1 ] && { rc=0; break; }\n",
+  "      [ \"$gst\" -eq 0 ] || { sleep 1; continue; }\n",
+  "    fi\n",
   "    if [ \"$1\" = add ] && grep -qxF \"$3\" \"$T.cur\"; then rc=0; break; fi\n",
-  "    cron_sweep \"$T.cur\" \"$T.swept\"\n",
+  "    cron_sweep \"$T.cur\" \"$T.swept\" || { sleep 1; continue; }\n",
   "    grep -vF \"$2\" \"$T.swept\" >\"$T.rest\"\n",
-  "    cp \"$T.rest\" \"$T.new\"\n",
-  "    [ \"$1\" = add ] && printf '%s\\n' \"$3\" >>\"$T.new\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || { sleep 1; continue; }\n",
+  "    cp \"$T.rest\" \"$T.new\" || { sleep 1; continue; }\n",
+  "    if [ \"$1\" = add ]; then\n",
+  "      printf '%s\\n' \"$3\" >>\"$T.new\" || { sleep 1; continue; }\n",
+  "    fi\n",
   "    crontab \"$T.new\" >/dev/null 2>&1 || { sleep 1; continue; }\n",
-  "    crontab -l >\"$T.chk\" 2>/dev/null\n",
-  "    grep -vF \"$2\" \"$T.chk\" | grep -v '^# \\(DO NOT EDIT\\|(\\)' >\"$T.a\"\n",
+  "    crontab -l >\"$T.chk\" 2>/dev/null || { sleep 1; continue; }\n",
+  "    grep -vF \"$2\" \"$T.chk\" >\"$T.filt\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || { sleep 1; continue; }\n",
+  "    grep -v '^# \\(DO NOT EDIT\\|(\\)' \"$T.filt\" >\"$T.a\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || { sleep 1; continue; }\n",
   "    grep -v '^# \\(DO NOT EDIT\\|(\\)' \"$T.rest\" >\"$T.b\"\n",
+  "    gst=$?\n",
+  "    [ \"$gst\" -le 1 ] || { sleep 1; continue; }\n",
   "    if cmp -s \"$T.a\" \"$T.b\"; then\n",
   "      if [ \"$1\" = add ]; then grep -qF \"$2\" \"$T.chk\" && { rc=0; break; }\n",
   "      else grep -qF \"$2\" \"$T.chk\" || { rc=0; break; }; fi\n",
@@ -448,9 +488,16 @@ static const char *const FAILBACK_BODY[] = {
   "  exit 1\n",
   "}\n",
   "\n",
+  "# CL-25: a saved pid is the installer's only while its command line says so.\n",
+  "ours() { # pid\n",
+  "  [ -n \"$SCRIPT\" ] && [ -r \"/proc/$1/cmdline\" ] || return 1\n",
+  "  case \"$(tr '\\0' ' ' <\"/proc/$1/cmdline\" 2>/dev/null)\" in *\"$SCRIPT\"*) return 0 ;; esac\n",
+  "  return 1\n",
+  "}\n",
+  "\n",
   "restore() { # reason\n",
   "  read_state\n",
-  "  [ -n \"$spid\" ] && [ \"$spid\" != \"$PPID\" ] && [ \"$spid\" != \"$$\" ] && kill \"$spid\" 2>/dev/null\n",
+  "  [ -n \"$spid\" ] && [ \"$spid\" != \"$PPID\" ] && [ \"$spid\" != \"$$\" ] && ours \"$spid\" && kill \"$spid\" 2>/dev/null\n",
   "  if alive; then\n",
   "    p=$(pid_now); kill \"$p\" 2>/dev/null\n",
   "    i=0\n",
@@ -468,9 +515,12 @@ static const char *const FAILBACK_BODY[] = {
   "    set_state failback-gave-up \"\" \"$1; could not restore the previous build\"\n",
   "    return\n",
   "  fi\n",
-  "  [ -f \"$CFG.prev\" ] && cp -f \"$CFG.prev\" \"$CFG\"\n",
+  "  cn=\"\"\n",
+  "  if [ -s \"$CFG.prev\" ]; then\n",
+  "    chmod 600 \"$CFG.prev\" && mv -f \"$CFG.prev\" \"$CFG\" || cn=\"; could not restore the previous config\"\n",
+  "  fi\n",
   "  rm -f \"$PIDF\"\n",
-  "  set_state restored \"\" \"$1\"\n",
+  "  set_state restored \"\" \"$1$cn\"\n",
   "  start_exe\n",
   "}\n",
   "\n",
@@ -517,7 +567,7 @@ static const char *const FAILBACK_BODY[] = {
   "    cron_edit add \"$FAILTAG\" \"$(fail_line)\"; exit $? ;;\n",
   "  phase) take_lock \"$LOCK\" 20 && set_state \"$2\" \"$3\" \"\" ;;\n",
   "  restore) take_lock \"$LOCK\" 20 && restore \"$2\" ;;\n",
-  "  done) take_lock \"$LOCK\" 20; finish ;;\n",
+  "  done) take_lock \"$LOCK\" 20 || exit 5; finish ;;\n",
   "  # A loop names its upgrade: a loop that outlived it stops here, touching nothing.\n",
   "  tick) [ -n \"${2:-}\" ] && [ \"$2\" != \"$ID\" ] && exit 1\n",
   "    take_lock \"$LOCK\" 2 || exit 0; tick ;;\n",
@@ -600,7 +650,7 @@ static bool failback_write(const char *path, const char *exe, const char *id, bo
     fputs(FAILBACK_BODY[i], f);
   (void)fchmod(fileno(f), 0700);
   /* On disk before it is renamed into place: cron runs it after a crash. */
-  bool synced = fflush(f) == 0 && fsync(fileno(f)) == 0;
+  bool synced = fflush(f) == 0 && !ferror(f) && fsync(fileno(f)) == 0;
   if (fclose(f) != 0 || !synced) {
     remove(path);
     return false;
@@ -632,17 +682,76 @@ static int failback_run(const char *arg) {
 }
 
 /* Takes the upgrade back out of cron and off the disk. */
-static void failback_clear(void) {
-  if (access(FAILBACK_FILE, X_OK) == 0) (void)failback_run("done");
+/* False when the script stays busy twice (exit 5): a tick holds its lock inside finish()
+ * and would delete what a new upgrade lays down (DL-27, as the Rust hub). */
+static bool failback_clear_checked(void) {
+  if (access(FAILBACK_FILE, X_OK) == 0) {
+    int rc = failback_run("done");
+    if (rc == 5) rc = failback_run("done");
+    if (rc == 5) return false;
+  }
   remove(FAILBACK_STATE);
   remove(FAILBACK_CONFIRM);
+  return true;
 }
+
+static void failback_clear(void) {
+  if (!failback_clear_checked()) {
+    remove(FAILBACK_STATE);
+    remove(FAILBACK_CONFIRM);
+  }
+}
+
+/* CL-26: an in-process rollback must not take its own safety net away before the
+ * old build is running.  The script is left in place with the state set to
+ * "restored": its tick starts the old build if the exec below fails or the
+ * build exits at once, and cleans up once it is alive.  No script, or a state
+ * that cannot be rewritten: the plain clear, as before. */
+static void failback_mark_restored(const char *why) {
+  char line[256], tmp[64];
+  FILE *f = access(FAILBACK_FILE, X_OK) == 0 ? fopen(FAILBACK_STATE, "r") : NULL;
+  bool got = f && fgets(line, sizeof(line), f) != NULL;
+  if (f) fclose(f);
+  char *bar = got ? strchr(line, '|') : NULL;
+  if (!bar || bar == line) {
+    failback_clear();
+    return;
+  }
+  if (strncmp(bar + 1, "restored|", 9) == 0 || strncmp(bar + 1, "failback-gave-up|", 17) == 0)
+    return; /* the script is already on it */
+  *bar = '\0';
+  usnprintf(tmp, sizeof(tmp), "%s.tmp", FAILBACK_STATE);
+  unlink(tmp);
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  f = fd >= 0 ? fdopen(fd, "w") : NULL;
+  if (!f) {
+    if (fd >= 0) close(fd);
+  } else {
+    char note[161];
+    size_t n = 0;
+    for (const char *q = why ? why : ""; *q && n < sizeof(note) - 1; q++)
+      if (*q != '|' && *q != '\r' && *q != '\n') note[n++] = *q;
+    note[n] = '\0';
+    fprintf(f, "%s|restored|%lld||%s\n", line, (long long)time(NULL), note);
+    if (fclose(f) == 0 && rename(tmp, FAILBACK_STATE) == 0) return;
+  }
+  unlink(tmp);
+  failback_clear();
+}
+
+/* CL-24: set when the confirm could not be written; tried again until the
+ * state moves on, or a good build is rolled back. */
+static bool g_confirm_retry = false;
 
 /* The new build is up and has proved it can do its job. */
 void updater_failback_confirm(void) {
   char line[256];
+  g_confirm_retry = false;
   FILE *f = fopen(FAILBACK_STATE, "r");
-  if (!f) return;
+  if (!f) {
+    if (errno != ENOENT) g_confirm_retry = true; /* a state we could not open is read again */
+    return;
+  }
   bool got = fgets(line, sizeof(line), f) != NULL;
   fclose(f);
   if (!got) return;
@@ -653,9 +762,12 @@ void updater_failback_confirm(void) {
   char tmp[64];
   usnprintf(tmp, sizeof(tmp), "%s.tmp", FAILBACK_CONFIRM);
   f = fopen(tmp, "w");
-  if (!f) return;
+  if (!f) {
+    g_confirm_retry = true;
+    return;
+  }
   fprintf(f, "%s\n", line);
-  if (fclose(f) == 0) (void)rename(tmp, FAILBACK_CONFIRM);
+  if (fclose(f) != 0 || rename(tmp, FAILBACK_CONFIRM) != 0) g_confirm_retry = true;
 }
 
 /* Why this build is running instead of the one asked for: the note the script
@@ -686,6 +798,7 @@ bool updater_failback_note(char *out, size_t out_size) {
  * it settles its own upgrade.  Once per process. */
 void updater_standalone_tick(bot_state_t *state) {
   static bool done = false;
+  if (g_confirm_retry) updater_failback_confirm();
   if (done || state->hub_count != 0 || !(state->status & S_AUTHED)) return;
   done = true;
   char id[64], want[64], want_variant[16], ops[UPGRADE_OPS_MAX];
@@ -710,6 +823,7 @@ void updater_standalone_tick(bot_state_t *state) {
  * slow crontab never holds up the event loop. */
 static pid_t g_cron_pid = 0;
 static time_t g_cron_started = 0, g_cron_next = 0, g_cron_stat = 0;
+static time_t g_fetch_said = 0, g_build_said = 0; /* progress-note throttles */
 static int g_cron_wanted = -1;  /* -1 no hub has said, 0 off, 1 on */
 static char g_cron_status[CRON_STATUS_MAX + 1] = "";
 static bool g_cron_ours = false;
@@ -809,6 +923,7 @@ bool updater_cron_tick(const char *exe) {
     const char *arg = cron_helper_run_arg(exe, &fail);
     if (!arg) {
       usnprintf(g_cron_status, sizeof(g_cron_status), "failed:%s", fail);
+      g_cron_ours = false; /* a failed check is not "ours": no later line may overwrite it */
       g_cron_next = now + CRON_CHECK_SECS;
     } else {
       pid_t pid = fork();
@@ -825,6 +940,7 @@ bool updater_cron_tick(const char *exe) {
       } else {
         remove(CRON_HELPER);
         usnprintf(g_cron_status, sizeof(g_cron_status), "failed:cannot start the helper");
+        g_cron_ours = false; /* a failed check is not "ours": no later line may overwrite it */
       }
       /* Set before it finishes: an order that arrives meanwhile clears this, and
        * must not be overwritten when this child ends. */
@@ -919,7 +1035,7 @@ bool updater_hub_rollback(bot_state_t *state, const char *reason) {
                 "[UPGRADE] Could not restore %s; keeping the current one\n",
                 prev_cfg);
   remove(UPGRADE_MARKER_FILE);
-  failback_clear();
+  failback_mark_restored(reason ? reason : "hub aborted the upgrade");
 
   irc_printf(state, "QUIT :Upgrade aborted; restoring previous build...\r\n");
   irc_disconnect(state);
@@ -966,37 +1082,6 @@ bool updater_hub_rollback(bot_state_t *state, const char *reason) {
   } while (0)
 #endif
 
-/* A statically linked release binary carries the CA-bundle path of the distro
- * it was built on (Alpine: /etc/ssl/certs/ca-certificates.crt), which RHEL /
- * Rocky / Fedora do not have — every https fetch would then fail closed.  If
- * that compiled-in bundle is missing here, point curl at the first readable
- * bundle this host does have.  A distro-built (dynamic) libcurl's default is
- * right for its own host and is left alone.  Peer verification stays on
- * either way; this only chooses which trust store it uses. */
-static void updater_set_ca(CURL *h) {
-#if LIBCURL_VERSION_NUM >= 0x074600 /* 7.70: curl_version_info()->cainfo */
-  static const char *const bundles[] = {
-      "/etc/ssl/certs/ca-certificates.crt",               /* Debian/Ubuntu/Alpine */
-      "/etc/pki/tls/certs/ca-bundle.crt",                 /* RHEL/Rocky/Fedora    */
-      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* RHEL (extracted)     */
-      "/etc/ssl/ca-bundle.pem",                           /* openSUSE             */
-      "/etc/ssl/cert.pem",                                /* Alpine/BSD           */
-  };
-  const curl_version_info_data *vi = curl_version_info(CURLVERSION_NOW);
-  if (vi && vi->age >= CURLVERSION_SEVENTH && vi->cainfo &&
-      access(vi->cainfo, R_OK) == 0)
-    return;
-  for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
-    if (access(bundles[i], R_OK) == 0) {
-      curl_easy_setopt(h, CURLOPT_CAINFO, bundles[i]);
-      return;
-    }
-  }
-#else
-  (void)h;
-#endif
-}
-
 static size_t write_callback(void *contents, size_t size, size_t nmemb,
                              void *userp) {
   size_t realsize = size * nmemb;
@@ -1039,6 +1124,10 @@ static void updater_set_timeouts(CURL *h) {
   curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, g_fetch_quick ? 5L : 30L);
   curl_easy_setopt(h, CURLOPT_TIMEOUT,
                    g_fetch_quick ? g_fetch_quick : UPDATE_FETCH_TIMEOUT);
+#if LIBCURL_VERSION_NUM >= 0x075700 /* 7.87.0: CURLOPT_QUICK_EXIT */
+  /* M-27: see irchub hub_update.c curl_common. */
+  if (g_fetch_quick) (void)curl_easy_setopt(h, CURLOPT_QUICK_EXIT, 1L);
+#endif
 }
 
 static bool fetch_url(const char *url, http_response_t *response) {
@@ -1067,7 +1156,7 @@ static bool fetch_url(const char *url, http_response_t *response) {
    * updater onto scp://, ftp:// or any other scheme curl was built with. */
   curl_easy_setopt(curl_handle, CURLOPT_FAILONERROR, 1L);
   UPDATER_SET_PROTOCOLS(curl_handle);
-  updater_set_ca(curl_handle);
+  (void)ca_curl_apply(curl_handle);
   updater_set_timeouts(curl_handle);
 
   CURLcode res = curl_easy_perform(curl_handle);
@@ -1091,13 +1180,12 @@ static int stage_fetch_tick(void *data, curl_off_t total, curl_off_t now, curl_o
   (void)ut;
   (void)un;
   static int last = -1;
-  static time_t said = 0;
   time_t t = time(NULL);
-  if (total <= 0 || t - said < 2) return 0;
+  if (total <= 0 || t - g_fetch_said < 2) return 0;
   int pct = (int)(now * 100 / total);
   if (pct == last) return 0;
   last = pct;
-  said = t;
+  g_fetch_said = t;
   char note[16];
   usnprintf(note, sizeof(note), "%d%%", pct);
   stage_say("fetching", "", note);
@@ -1133,7 +1221,7 @@ static bool download_file(const char *url, const char *outfile) {
    * updater onto scp://, ftp:// or any other scheme curl was built with. */
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
   UPDATER_SET_PROTOCOLS(curl);
-  updater_set_ca(curl);
+  (void)ca_curl_apply(curl);
   updater_set_timeouts(curl);
   if (g_stage_fetching) {
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, stage_fetch_tick);
@@ -1171,12 +1259,24 @@ static bool verify_sha256(const char *filepath, const char *expected_hash) {
   }
   unsigned char buffer[4096];
   size_t bytes_read = 0;
-  while ((bytes_read = fread(buffer, 1, sizeof(buffer), f)) > 0) {
-    if (1 != EVP_DigestUpdate(ctx, buffer, bytes_read)) {
+  for (;;) {
+    bytes_read = fread(buffer, 1, sizeof(buffer), f);
+    int err = errno;
+    if (bytes_read && EVP_DigestUpdate(ctx, buffer, bytes_read) != 1) {
       EVP_MD_CTX_free(ctx);
       fclose(f);
       return false;
     }
+    if (ferror(f)) {
+      if (err == EINTR) {
+        clearerr(f);
+        continue;
+      }
+      EVP_MD_CTX_free(ctx);
+      fclose(f);
+      return false;
+    }
+    if (feof(f)) break;
   }
   if (1 != EVP_DigestFinal_ex(ctx, hash, &hash_len)) {
     EVP_MD_CTX_free(ctx);
@@ -1448,7 +1548,7 @@ void updater_check_for_updates(bot_state_t *state, const char *nick) {
         char *dep = strtok_r(deps_copy, ",", &saveptr_dep);
 
         while (dep) {
-          if (!check_dependency(dep)) {
+          if (strcasecmp(dep, "none") != 0 && !check_dependency(dep)) {
             if (all_deps_ok) {
               usnprintf(deps_status, sizeof(deps_status), "[FAILED: %s", dep);
             } else {
@@ -2043,7 +2143,7 @@ static bool preflight_artifact(const char *url, char *reason, size_t reason_size
   curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 2L);
   curl_easy_setopt(h, CURLOPT_FAILONERROR, 1L);
   UPDATER_SET_PROTOCOLS(h);
-  updater_set_ca(h);
+  (void)ca_curl_apply(h);
   updater_set_timeouts(h);
   g_fetch_quick = 0;
   CURLcode res = curl_easy_perform(h);
@@ -2154,9 +2254,35 @@ bool updater_hub_prepare_check(bot_state_t *state, const char *target_ver,
  * down when the stage is stopped. */
 static volatile sig_atomic_t g_build_pgid = 0;
 
+/* A bare command name (make, cargo) is looked up on PATH, as the Rust port's
+ * Command does; a path runs as given.  Done by the caller before the fork: the
+ * child of a process that has resolver threads may only do async-signal-safe
+ * work until it execs, and execvp is not on that list.  Not found: the name
+ * itself, which then fails in execv as execvp would. */
+static void run_path(const char *name, char *out, size_t cap) {
+  snprintf(out, cap, "%s", name);
+  if (strchr(name, '/')) return;
+  const char *path = getenv("PATH");
+  if (!path || !*path) path = "/usr/local/bin:/usr/bin:/bin";
+  while (*path) {
+    size_t n = strcspn(path, ":");
+    char cand[PATH_MAX];
+    int w = snprintf(cand, sizeof(cand), "%.*s%s%s", (int)n, path, n ? "/" : "./", name);
+    struct stat st;
+    if (w > 0 && (size_t)w < sizeof(cand) && access(cand, X_OK) == 0 && stat(cand, &st) == 0 &&
+        S_ISREG(st.st_mode)) {
+      snprintf(out, cap, "%s", cand);
+      return;
+    }
+    path += n + (path[n] == ':' ? 1 : 0);
+  }
+}
+
 static int run_bounded(const char *const argv[], int timeout_s, char *out,
                        size_t out_size) {
   if (out && out_size) out[0] = '\0';
+  char exe_path[PATH_MAX];
+  run_path(argv[0], exe_path, sizeof(exe_path));
   int pipefd[2];
   if (pipe(pipefd) != 0) return -1;
   pid_t pid = fork();
@@ -2177,10 +2303,9 @@ static int run_bounded(const char *const argv[], int timeout_s, char *out,
     /* execv() takes char *const[] for historical reasons only: POSIX never
      * writes through it, so the union passes the const array unchanged. */
     union { const char *const *ro; char *const *rw; } av = { .ro = argv };
-    /* A bare name (make, cargo) is looked up on PATH, as the Rust port's Command does;
-     * a path runs as given. */
-    if (strchr(argv[0], '/')) execv(argv[0], av.rw);
-    else execvp(argv[0], av.rw);
+    /* argv[0] was resolved before the fork (see run_path): only execv, which is
+     * async-signal-safe, runs here. */
+    execv(exe_path, av.rw);
     _exit(127);
   }
   (void)setpgid(pid, pid);
@@ -2367,12 +2492,11 @@ static void stage_count_crates(const char *dir, int *total, int *done) {
 
 /* From run_bounded's loop: at most one look every 5 s, and a word only on a change. */
 static void stage_build_tick(void) {
-  static time_t said = 0;
   static char last[64] = "";
   if (!g_stage_build) return;
   time_t t = time(NULL);
-  if (t - said < 5) return;
-  said = t;
+  if (t - g_build_said < 5) return;
+  g_build_said = t;
   char path[512], note[64];
   int total = 0, done = 0;
   usnprintf(path, sizeof(path), "%s/Cargo.toml", g_stage_build);
@@ -2396,6 +2520,15 @@ static void stage_fail(const char *code, const char *note) {
 }
 
 /* The whole job, in the child. */
+/* CL-04: the staged build reaches the disk before it counts as staged, so a
+ * power loss after the swap cannot leave an empty or partial binary. */
+static bool stage_fsync_file(const char *path) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  bool ok = fsync(fd) == 0;
+  return close(fd) == 0 && ok;
+}
+
 /* One candidate, in the stage child: fetch, verify, unpack, build (source),
  * -selftest, and keep it as STAGE_DIR/new.  False with *code / why on any
  * failure, after removing what it laid down, so the next candidate starts
@@ -2453,7 +2586,9 @@ static bool stage_one(const manifest_row_t *row, const char **code, char *why, s
   if (rc != 0)
     STAGE_NO("selftest", "new build failed its selftest: %.*s",
              uprec(out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"), 200), out[0] ? out : (rc < 0 ? "timed out" : "it exited with an error"));
+  if (!stage_fsync_file(bin)) STAGE_NO("dir", "could not sync the staged build");
   if (rename(bin, STAGE_DIR "/new") != 0) STAGE_NO("dir", "could not keep the staged build");
+  (void)fsync_parent(STAGE_DIR "/new");
 #undef STAGE_NO
   run_bounded(rmb, 60, NULL, 0);
   return true;
@@ -2527,10 +2662,12 @@ static void stage_stop(pid_t pid) {
   (void)waitpid(pid, NULL, 0);
 }
 
-/* A hub's STAGE.  Starting again for the same build is a no-op, so a repeat costs
- * nothing. */
+/* A hub's STAGE.  Starting again for the same run and version is a no-op, so a repeat costs
+ * nothing; a changed version restarts the stage. */
 void updater_stage_start(const char *exe, const char *id, const char *ver, const char *variant) {
-  if (g_stage_id[0] && strcmp(g_stage_id, id) == 0 && (g_stage_pid > 0 || g_stage_ready)) return;
+  if (g_stage_id[0] && strcmp(g_stage_id, id) == 0 && strcmp(g_stage_ver, ver) == 0 &&
+      (g_stage_pid > 0 || (g_stage_ready && access(STAGE_DIR "/new", X_OK) == 0)))
+    return; /* a ready stage whose files are gone is restarted below */
   updater_stage_clear();
   stage_rm();
   usnprintf(g_stage_id, sizeof(g_stage_id), "%s", id);
@@ -2671,8 +2808,8 @@ int updater_stage_main(const char *ver, const char *variant) {
   return 1; /* stage_child ends in _exit */
 }
 
-/* The last report could not be sent (no hub link, or the driver's peer link is
- * down): say the current state again on the next tick. */
+/* The last report could not be sent (link unavailable or send rejected);
+ * say the current state again on the next tick. */
 void updater_stage_unsaid(void) { g_stage_said = 0; }
 
 /* A stage belongs to one process: whatever a dead one left is rubbish. */
@@ -2714,23 +2851,34 @@ static time_t tidy_newest(const char *exe, char *prev_exe, size_t pe, char *prev
   return t;
 }
 
+/* Removes one kept file: true when it was removed, false when it was not there; any other
+ * failure is logged and counted in *errs. */
+static bool tidy_remove(const char *path, int *errs, const bot_state_t *state) {
+  if (remove(path) == 0) return true;
+  if (errno == ENOENT) return false;
+  (*errs)++;
+  log_message(L_INFO, state, "[UPGRADE] Could not remove %s: %s\n", path, strerror(errno));
+  return false;
+}
+
 /* Once a minute from the main loop.  True when it removed something. */
+static time_t g_tidy_next = 0;
 bool updater_tidy_tick(const bot_state_t *state, const char *exe) {
-  static time_t next = 0;
   time_t now = time(NULL);
-  if (now < next) return false;
-  next = now + 60;
+  if (now < g_tidy_next) return false;
+  g_tidy_next = now + 60;
   if (g_stage_pid > 0 || access(UPGRADE_MARKER_FILE, F_OK) == 0 || updater_install_in_progress())
     return false;
   char pe[PATH_MAX + 8], pc[PATH_MAX];
   time_t t = tidy_newest(exe, pe, sizeof(pe), pc, sizeof(pc));
   if (!t || now < t + UPGRADE_TIDY_SECS) return false;
-  bool had_exe = exe && exe[0] && access(pe, F_OK) == 0, had_cfg = access(pc, F_OK) == 0;
-  if (had_exe) remove(pe);
-  if (had_cfg) remove(pc);
+  bool had_exe = false, had_cfg = false, had_failed = false;
+  int errs = 0;
+  if (exe && exe[0]) had_exe = tidy_remove(pe, &errs, state);
+  had_cfg = tidy_remove(pc, &errs, state);
   char failed[PATH_MAX + 8];
   usnprintf(failed, sizeof(failed), "%s.failed", exe ? exe : "");
-  bool had_failed = exe && exe[0] && remove(failed) == 0;
+  if (exe && exe[0]) had_failed = tidy_remove(failed, &errs, state);
   int stages = 0;
   DIR *d = opendir(".");
   if (d) {
@@ -2742,8 +2890,10 @@ bool updater_tidy_tick(const bot_state_t *state, const char *exe) {
       }
     closedir(d);
   }
+  if (errs > 0) g_tidy_next = now + 3600; /* a file that will not go: look again in an hour */
+  if (!(had_exe || had_cfg || had_failed || stages > 0)) return false;
   log_message(L_INFO, state, "[UPGRADE] Removed what the last upgrade kept for rollback "
-              "(previous build: %s, previous config: %s, failed build: %s, set-aside stages: %d) "
+              "(previous build: %s, previous config: %s, failed build: %s, set-aside stages scheduled: %d) "
               "after %d days\n", had_exe ? "yes" : "no", had_cfg ? "yes" : "no",
               had_failed ? "yes" : "no", stages, UPGRADE_TIDY_SECS / 86400);
   return true;
@@ -2847,8 +2997,6 @@ static bool write_hub_upgrade_script(const bot_state_t *state, const char *kind,
   fprintf(f, "  sleep 1\n");
   fprintf(f, "done\n");
   fprintf(f, "UPGRADE_DIR=\"./bot_build_tmp\"\n");
-  fprintf(f, "rm -rf \"$UPGRADE_DIR\"\n");
-  fprintf(f, "mkdir \"$UPGRADE_DIR\" || exit 1\n");
   /* One rollback path for every failure below: put <exe>.prev back and run
    * it, so a bot that cannot upgrade still comes back on the old build. */
   fprintf(f, "rollback() {\n");
@@ -2865,6 +3013,9 @@ static bool write_hub_upgrade_script(const bot_state_t *state, const char *kind,
   /* The loop names this upgrade, so it stops once a later one owns the script. */
   fprintf(f, "FB_ID=$(cut -d'|' -f1 <\"" FAILBACK_STATE "\" 2>/dev/null)\n");
   fprintf(f, "( while ./" FAILBACK_FILE " tick \"$FB_ID\"; do sleep 10; done ) </dev/null >/dev/null 2>&1 &\n");
+  /* the loop and rollback exist before anything can fail: no exit leaves the bot down */
+  fprintf(f, "rm -rf \"$UPGRADE_DIR\"\n");
+  fprintf(f, "mkdir \"$UPGRADE_DIR\" || rollback \"could not make the work directory\"\n");
   if (!is_staged)
   fprintf(f, "tar -xzf \"$ARCHIVE\" --strip-components=1 -C \"$UPGRADE_DIR\" "
              "2>/dev/null || rollback \"could not extract artifact\"\n");
@@ -3037,7 +3188,11 @@ bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
    * more before removing the state, the script and upgrade.sh: whatever this
    * upgrade had written by then would go with them (nightly 2026-11-06).
    * "done" waits on the lock a tick holds, so that tick is over when it returns. */
-  failback_clear();
+  if (!failback_clear_checked()) {
+    if (archive[0]) remove(archive);
+    *err = "previous failback cleanup incomplete";
+    return false;
+  }
 
   /* Flush the live config, then snapshot the pair we may have to restore.
    * Both are copied: <exe> stays in place until the new one is renamed over it,
@@ -3122,6 +3277,8 @@ bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
   remove(prev_cfg);
   remove(archive);
   remove(UPGRADE_MARKER_FILE);
+  /* CL-03: the old build is still in place, so start it rather than leave the node down. */
+  execl(state->executable_path, state->executable_path, (char *)NULL);
   handle_fatal_error("execl upgrade.sh");
 }
 #else /* !HAVE_CURL */
@@ -3183,3 +3340,32 @@ bool updater_hub_commit(bot_state_t *state, const char *upgrade_id,
   return false;
 }
 #endif /* HAVE_CURL */
+
+/* bot_clock_rebase (bot.c): the updater's timers, moved by a wall-clock step.
+ * Past stamps never end later than now; g_cron_next / g_tidy_next are deadlines
+ * and keep their distance; 0 = never stays 0. */
+void updater_clock_shift(long long d, time_t now) {
+  time_t *past[] = {&g_cron_started, &g_cron_stat,
+#ifdef HAVE_CURL
+                    &g_stage_started, &g_stage_said, &g_stage_done,
+#endif
+                    &g_fetch_said, &g_build_said};
+  for (size_t i = 0; i < sizeof(past) / sizeof(past[0]); i++) {
+    time_t *t = past[i];
+    if (*t <= 0) continue;
+    *t += (time_t)d;
+    if (*t < 1) *t = 1;
+    if (*t > now) *t = now;
+  }
+  time_t *fut[] = {&g_cron_next,
+#ifdef HAVE_CURL
+                   &g_tidy_next,
+#endif
+  };
+  for (size_t i = 0; i < sizeof(fut) / sizeof(fut[0]); i++) {
+    time_t *t = fut[i];
+    if (*t <= 0) continue;
+    *t += (time_t)d;
+    if (*t < 1) *t = 1;
+  }
+}

@@ -216,6 +216,22 @@ bool chanenf_roster_set(chan_t *c, const char *nick, const char *hostmask,
   return true;
 }
 
+/* An active, unexpired record for this channel or `*` has this mask.  A record
+ * that ran out or was deleted must not lift a ban another record still lists:
+ * step (b) would set it again at once. */
+static bool ban_listed(const bot_state_t *state, const char *chan, const char *mask,
+                       time_t now) {
+  for (int i = 0; i < state->cfg_ban_count; i++) {
+    const cfg_ban_t *b = &state->cfg_bans[i];
+    if (!b->active || (b->expires > 0 && b->expires <= now) ||
+        irc_casecmp(b->mask, mask) != 0)
+      continue;
+    if (strcmp(b->chan, "*") == 0 || irc_casecmp(b->chan, chan) == 0)
+      return true;
+  }
+  return false;
+}
+
 static bool live_has_ban(const chan_t *c, const char *mask) {
   for (int i = 0; i < c->ban_count; i++)
     if (irc_casecmp(c->bans[i].mask, mask) == 0)
@@ -1635,7 +1651,7 @@ static void ban_sweep(bot_state_t *state, chan_t *c, time_t now) {
       continue;
     if (strcmp(b->chan, "*") != 0 && irc_casecmp(b->chan, c->name) != 0)
       continue;
-    if (live_has_ban(c, b->mask)) {
+    if (live_has_ban(c, b->mask) && !ban_listed(state, c->name, b->mask, now)) {
       char why[16];
       usnprintf(why, sizeof(why), "%s", b->active ? "expired" : "removed");
       usnprintf(bm, sizeof(bm), "%s", b->mask);
@@ -1696,6 +1712,11 @@ static void banidle_sweep(bot_state_t *state, chan_t *c, time_t now) {
       continue;
     usnprintf(bm, sizeof(bm), "%s", r->mask);
     if (!live_has_ban(c, bm))
+      continue;
+    bool sticky = false; /* a sticky record of the same mask would set it again */
+    for (int j = 0; j < nrec && !sticky; j++)
+      sticky = strchr(recs[j]->flags, 's') && irc_casecmp(recs[j]->mask, bm) == 0;
+    if (sticky)
       continue;
     ban_track_t *t = track_get(state, c->name, bm, now);
     if (t->checked_at && now - t->checked_at < 60 && !t->overlap_ok)
@@ -1777,11 +1798,15 @@ static void minute_sweep(bot_state_t *state, time_t now) {
   for (chan_t *c = state->chanlist; c; c = c->next)
     if (c->is_managed && c->status == C_IN)
       banidle_sweep(state, c, now);
-  /* idle clocks of bans that are gone from every list */
+  /* idle clocks of bans that are gone from every list: one a record still lists
+   * is kept (a banidle over a day would never run out).  Every 60th sweep only:
+   * the check scans every ban per old clock, and a clock is over a day old. */
+  if (++state->enf_minutes % 60 != 0) return;
   for (int i = 0; i < state->ban_track_count; i++) {
     ban_track_t *t = &state->ban_track[i];
     if (!t->chan[0] ||
-        (now - t->last_match > 86400 && now - t->set_at > 86400)) {
+        (now - t->last_match > 86400 && now - t->set_at > 86400 &&
+         !ban_listed(state, t->chan, t->mask, now))) {
       *t = state->ban_track[--state->ban_track_count]; /* compact */
       i--;
     }

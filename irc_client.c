@@ -14,7 +14,12 @@
 #include <openssl/x509v3.h>
 
 #include "bot.h"
+#include "bot_resolve.h"
+#include "ca_certs.h"
 #include "utf8_cut.h"
+
+static bool plain_first;  /* a plain link that has not been read from yet (2.5.7) */
+static void plain_closed_first(bot_state_t *state);
 
 /* ---- Server refusals (bans / throttles) ----------------------------------
  *
@@ -276,8 +281,12 @@ void irc_server_block_desc(const bot_state_t *state, int idx, char *buf,
   if (b->kind == SB_NONE || b->until <= now) return;
   char left[32];
   refusal_fmt_secs(left, sizeof(left), (long long)(b->until - now));
-  usnprintf(buf, len, "%s %s", b->kind == SB_THROTTLED ? "throttled" : "banned",
-           left);
+  usnprintf(buf, len, "%s %s",
+            b->kind == SB_THROTTLED   ? "throttled"
+            : b->kind == SB_TLS       ? "TLS refused"
+            : b->kind == SB_NEEDS_TLS ? "needs TLS"
+                                      : "banned",
+            left);
 }
 
 /* First slot at or after current_server_index (wrapping) that is not held;
@@ -551,6 +560,7 @@ int irc_write_raw(bot_state_t *state, const char *buffer, int len) {
       ERR_print_errors_fp(stderr);
       log_message(L_INFO, state,
                   "[INFO] Lost connection to server (SSL write error).\n");
+      sendq_clear(state); /* BB-1: not one more timeout per queued line in irc_disconnect's drain */
       irc_disconnect(state);
       return -1;
     }
@@ -564,6 +574,9 @@ int irc_write_raw(bot_state_t *state, const char *buffer, int len) {
         if (errno == EINTR) continue;
         log_message(L_INFO, state,
                     "[INFO] Lost connection to server (write error).\n");
+        if (plain_first && !state->irc_attempt_ok) plain_closed_first(state);
+        plain_first = false;
+        sendq_clear(state); /* BB-1: as above */
         irc_disconnect(state);
         return -1;
       }
@@ -581,8 +594,10 @@ int irc_write_raw(bot_state_t *state, const char *buffer, int len) {
  * irc_dial_process) and bounded per step (irc_dial_tick: 10 s a connect, 15 s TLS).
  * The blocking connect froze the bot up to 10 s per dead address, and the
  * blocking SSL_connect had no bound at all.  server_fd stays -1 until the
- * link is up, so nothing else sees a half-open one.  (Name resolution is
- * still getaddrinfo, which blocks.) */
+ * link is up, so nothing else sees a half-open one.  Name resolution runs on
+ * a resolver thread (bot_resolve.c, 2.5.7): the dial waits for its answer with
+ * g_dial.rid set, bounded by BOT_RESOLVE_WAIT_SECS; an address literal needs no
+ * lookup and is answered on the spot. */
 #define IRC_DIAL_TIMEOUT 10 /* the connect, per address */
 #define IRC_TLS_TIMEOUT 15  /* the TLS handshake (the Rust bot's bound too) */
 static struct {
@@ -597,10 +612,18 @@ static struct {
   const char *ports[3];
   int port_idx;
   struct addrinfo *res, *ai; /* the port's addresses, the next to try */
+  uint64_t rid;              /* the port's name lookup on a resolver thread, 0 = none */
   struct sockaddr_storage vhost;
   int vhost_family;
   int fam_skip, fam_ok; /* this port's addresses outside / in the vhost's family */
-} g_dial = {.fd = -1};
+  /* 2.5.7: the TLS setting of the slot being dialed, and what this attempt's
+   * refusals add up to */
+  slot_tls_t tlsm;
+  int slot;                          /* the slot dialed, -1 for a jump outside the list */
+  char entry[POOL_UUID_LEN + 1];     /* its pool entry (reports), "" = none */
+  int tls_refused;                   /* addresses whose TLS failed or was refused this attempt */
+  char tls_reason[POOL_TLS_REASON_MAX + 1]; /* the last one's reason */
+} g_dial = {.fd = -1, .slot = -1};
 
 static void dial_connected(bot_state_t *state);
 static void dial_tls_step(bot_state_t *state);
@@ -619,8 +642,94 @@ static void dial_drop(bot_state_t *state) {
   g_dial.tls = false;
 }
 
+static void dial_next(bot_state_t *state);
+static void dial_attempt_end(bot_state_t *state);
+
+/* The addresses of the port now in g_dial.ports[port_idx]: a literal at once,
+ * a name on a resolver thread.  True = g_dial.res / ai are set (NULL when the
+ * lookup failed, as before); false = the answer is awaited (g_dial.rid). */
+static bool dial_resolve_begin(bot_state_t *state) {
+  const char *port = g_dial.ports[g_dial.port_idx];
+  g_dial.res = g_dial.ai = NULL;
+  if (bot_resolve_literal(g_dial.host)) {
+    if (bot_resolve_numeric(g_dial.host, port, &g_dial.res) != 0) g_dial.res = NULL;
+    g_dial.ai = g_dial.res;
+    return true;
+  }
+  g_dial.rid = bot_resolve_start(BOT_RESOLVE_IRC, g_dial.host, port);
+  if (!g_dial.rid) {
+    log_message(L_INFO, state, "[WARN] Cannot start a lookup of %s: skipped\n", g_dial.host);
+    return true;
+  }
+  g_dial.started = time(NULL);
+  return false;
+}
+
+/* The resolver's answer for the port in flight, or its bound: on with the
+ * dial.  Called every tick. */
+static void dial_resolve_poll(bot_state_t *state) {
+  if (!g_dial.rid) return;
+  int rc = 0;
+  struct addrinfo *res = NULL;
+  int got = bot_resolve_take(g_dial.rid, &rc, &res);
+  if (got == 0) {
+    if (time(NULL) - g_dial.started <= BOT_RESOLVE_WAIT_SECS) return;
+    bot_resolve_cancel(g_dial.rid);
+    log_message(L_INFO, state, "[WARN] DNS lookup of %s timed out after %d seconds.\n",
+                g_dial.host, BOT_RESOLVE_WAIT_SECS);
+  } else if (got == 1 && rc == 0) {
+    g_dial.res = res;
+    g_dial.ai = res;
+  }
+  /* a failed lookup: no addresses, the next port or the end of the attempt */
+  g_dial.rid = 0;
+  dial_next(state);
+}
+
+/* The slot's TLS setting is still the one this dial used (a pool or setting push
+ * during the dial may have corrected it: a hold would belong to the old one). */
+static bool dial_setting_unchanged(const bot_state_t *state, int idx) {
+  if (idx < 0 || idx >= state->server_count) return true;
+  char h[POOL_HOST_MAX + 1];
+  int p = 0;
+  if (!pool_hostport_parse(state->server_list[idx], h, sizeof(h), &p)) return true;
+  slot_tls_t cur;
+  pool_slot_tls(state, idx, h, p, &cur);
+  return pool_tls_sig(&cur) == pool_tls_sig(&g_dial.tlsm);
+}
+
+/* The attempt is over with no link: when TLS failed or was refused on any
+ * address, the slot is held (300 s, doubling to an hour per strike; cleared
+ * by the next 001), so a bad certificate is not redialed fast. */
+static void dial_attempt_end(bot_state_t *state) {
+  if (g_dial.tls_refused <= 0) return;
+  /* the slot as the list is now: a pool or order push during the dial moved it
+   * (servers_rebuild follows irc_server_idx; -1 = a one-off dial, no slot) */
+  int idx = g_dial.slot >= 0 ? state->irc_server_idx : -1;
+  int n = g_dial.tls_refused;
+  g_dial.tls_refused = 0;
+  if (idx < 0 || idx >= state->server_count) return;
+  if (!dial_setting_unchanged(state, idx)) return; /* corrected during the dial: no hold */
+  server_block_t *b = &state->server_blocks[idx];
+  int strikes = b->kind == SB_TLS && b->strikes < 32 ? b->strikes + 1 : 1;
+  long long hold = TLS_HOLD_BASE;
+  for (int i = 1; i < strikes && hold < TLS_HOLD_MAX; i++) hold *= 2;
+  if (hold > TLS_HOLD_MAX) hold = TLS_HOLD_MAX;
+  b->kind = SB_TLS;
+  b->tls_sig = pool_tls_sig(&g_dial.tlsm);
+  b->strikes = strikes;
+  b->until = time(NULL) + (time_t)hold;
+  usnprintf(b->reason, sizeof(b->reason), "%s", g_dial.tls_reason);
+  char hs[32];
+  refusal_fmt_secs(hs, sizeof(hs), hold);
+  log_message(L_INFO, state,
+              "[WARN] %s: TLS failed on %d address%s (%s): skipped for %s (strike %d)\n",
+              state->server_list[idx], n, n == 1 ? "" : "es", g_dial.tls_reason, hs, strikes);
+}
+
 /* Start a connect to the next address that takes one, resolving the next
- * port when this one's run out; nothing left: the attempt is over. */
+ * port when this one's run out; nothing left: the attempt is over.  A name
+ * waiting for its lookup returns with g_dial.rid set; dial_resolve_poll goes on. */
 static void dial_next(bot_state_t *state) {
   for (;;) {
     while (g_dial.ai) {
@@ -667,21 +776,18 @@ static void dial_next(bot_state_t *state) {
                   g_dial.host, g_dial.ports[g_dial.port_idx],
                   g_dial.vhost_family == AF_INET6 ? "IPv6" : "IPv4", state->vhost);
     g_dial.fam_skip = g_dial.fam_ok = 0;
-    if (++g_dial.port_idx >= 3 || !g_dial.ports[g_dial.port_idx]) return;
+    if (++g_dial.port_idx >= 3 || !g_dial.ports[g_dial.port_idx]) {
+      dial_attempt_end(state);
+      return;
+    }
     log_message(L_INFO, state, "[INFO] Attempting to connect to %s:%s...\n",
                 g_dial.host, g_dial.ports[g_dial.port_idx]);
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(g_dial.host, g_dial.ports[g_dial.port_idx], &hints, &g_dial.res) != 0)
-      g_dial.res = NULL;
-    g_dial.ai = g_dial.res;
+    if (!dial_resolve_begin(state)) return; /* the lookup's answer starts the connects */
   }
 }
 
 void irc_connect(bot_state_t *state) {
-  if (state->server_fd != -1 || g_dial.fd >= 0) return;
+  if (state->server_fd != -1 || g_dial.fd >= 0 || g_dial.rid) return;
   time_t attempt_now = time(NULL);
   /* 'jump <host>' to a host outside a hub-managed bot's pool: once, no slot. */
   bool once = state->jump_once[0] != '\0';
@@ -821,6 +927,15 @@ void irc_connect(bot_state_t *state) {
     return;
   }
   memcpy(g_dial.host, host, strlen(host) + 1);
+  /* 2.5.7: how this slot is dialed (its J| record; none: 6697 "checking", any
+   * other port plain), and the pool entry reports are about */
+  g_dial.slot = once ? -1 : pick;
+  pool_slot_tls(state, g_dial.slot, g_dial.host, atoi(g_dial.ports[0]), &g_dial.tlsm);
+  g_dial.entry[0] = '\0';
+  if (!once && pick >= 0 && pool_entry_of_slot(state, pick))
+    usnprintf(g_dial.entry, sizeof(g_dial.entry), "%s", state->dial_uuid[pick]);
+  g_dial.tls_refused = 0;
+  g_dial.tls_reason[0] = '\0';
 
   g_dial.vhost_family = AF_UNSPEC;
   memset(&g_dial.vhost, 0, sizeof(g_dial.vhost));
@@ -843,85 +958,126 @@ void irc_connect(bot_state_t *state) {
 
   g_dial.port_idx = -1;
   g_dial.res = g_dial.ai = NULL;
+  g_dial.rid = 0;
   g_dial.fam_skip = g_dial.fam_ok = 0;
   dial_next(state);
   if (!once) state->current_server_index++;
 }
 
-/* Review 9: the CA certificates the server's chain is checked against:
- * OpenSSL's own default locations, and the first bundle found at the usual
- * paths (a static build does not know the host's layout).  False when none
- * could be loaded -- every server then reads as unverified. */
+/* The CA certificates the server's chain is checked against: the one rule of
+ * ca_certs.c (the host's list, never one of our own), the same list the
+ * updater trusts.  False when none could be loaded -- every server then reads
+ * as unverified. */
 static bool tls_load_cas(SSL_CTX *ctx) {
-  static const char *const bundles[] = {
-      "/etc/ssl/certs/ca-certificates.crt", /* Debian, Ubuntu, Alpine */
-      "/etc/pki/tls/certs/ca-bundle.crt",   /* RHEL, Rocky, Fedora */
-      "/etc/ssl/ca-bundle.pem",             /* openSUSE */
-      "/etc/ssl/cert.pem",                  /* BSDs, macOS, Alpine */
-  };
-  SSL_CTX_set_default_verify_paths(ctx);
-  for (size_t i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++)
-    if (access(bundles[i], R_OK) == 0 && SSL_CTX_load_verify_locations(ctx, bundles[i], NULL) == 1)
-      break;
-  ERR_clear_error(); /* a missing default path is not this link's error */
-  return sk_X509_OBJECT_num(X509_STORE_get0_objects(SSL_CTX_get_cert_store(ctx))) > 0;
+  return ca_load_store(SSL_CTX_get_cert_store(ctx)) > 0;
 }
 
-/* Review 9: the handshake is done; was the certificate good?  The chain was
- * checked with SSL_VERIFY_NONE, so a failure is only recorded: the link stays
- * up (IRC networks run self-signed certificates) and the log and `status`
- * say so. */
-static void tls_check_result(bot_state_t *state, bool have_cas) {
+/* The names a certificate carries (DNS subject alternative names, else the
+ * common name), space separated, for the log and the report.  Printable
+ * only: pool_tls_clean_names keeps just host-name characters. */
+static void cert_names(X509 *cert, char *out, size_t cap) {
+  out[0] = '\0';
+  if (!cert || cap == 0) return;
+  char raw[512];
+  size_t n = 0;
+  raw[0] = '\0';
+  GENERAL_NAMES *sans = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+  if (sans) {
+    for (int i = 0; i < sk_GENERAL_NAME_num(sans) && n + 70 < sizeof(raw); i++) {
+      const GENERAL_NAME *g = sk_GENERAL_NAME_value(sans, i);
+      if (g->type != GEN_DNS || !g->d.dNSName) continue;
+      const unsigned char *d = ASN1_STRING_get0_data(g->d.dNSName);
+      int dl = ASN1_STRING_length(g->d.dNSName);
+      if (!d || dl <= 0 || dl > 64) continue;
+      n += (size_t)usnprintf(raw + n, sizeof(raw) - n, "%s%.*s", n ? " " : "", dl, (const char *)d);
+    }
+    GENERAL_NAMES_free(sans);
+  }
+  if (!n) {
+    char cn[128];
+    X509_NAME *sn = X509_get_subject_name(cert);
+    if (sn && X509_NAME_get_text_by_NID(sn, NID_commonName, cn, sizeof(cn)) > 0)
+      usnprintf(raw, sizeof(raw), "%s", cn);
+  }
+  char clean[POOL_TLS_NAMES_MAX + 1];
+  pool_tls_clean_names(raw, clean, sizeof(clean));
+  usnprintf(out, cap, "%s", clean);
+}
+
+/* What the certificate check says of the handshake that just finished. */
+typedef struct {
+  bool ok;     /* a certificate, a CA list, a good chain, the right name */
+  bool noca;   /* no CA certificates on this host: neither good nor bad */
+  char reason[POOL_TLS_REASON_MAX + 1];
+  char names[POOL_TLS_NAMES_MAX + 1];
+} tls_verdict_t;
+
+static void tls_verdict(bot_state_t *state, bool have_cas, tls_verdict_t *v) {
+  memset(v, 0, sizeof(*v));
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
   X509 *cert = SSL_get1_peer_certificate(state->ssl);
 #else
   X509 *cert = SSL_get_peer_certificate(state->ssl);
 #endif
   long vr = SSL_get_verify_result(state->ssl);
-  state->irc_tls_verified = cert && vr == X509_V_OK;
-  usnprintf(state->irc_tls_why, sizeof(state->irc_tls_why), "%s",
-           !cert ? "no certificate" : !have_cas ? "no CA certificates on this host"
-                                                : X509_verify_cert_error_string(vr));
+  v->ok = cert && have_cas && vr == X509_V_OK;
+  v->noca = cert && !have_cas;
+  usnprintf(v->reason, sizeof(v->reason), "%s",
+            !cert ? "no certificate"
+            : !have_cas ? (ca_choice()->src == CA_SRC_EXPLICIT_BAD ? "SSL_CERT_FILE is not usable"
+                                                                   : "no CA certificates on this host")
+                        : X509_verify_cert_error_string(vr));
+  cert_names(cert, v->names, sizeof(v->names));
   X509_free(cert);
-  if (state->irc_tls_verified)
-    log_message(L_INFO, state, "[INFO] TLS certificate of %s verified.\n", g_dial.host);
-  else
-    log_message(L_INFO, state,
-                "[WARN] TLS certificate of %s NOT verified (%s): the link is encrypted, "
-                "but the server's identity is unchecked.\n",
-                g_dial.host, state->irc_tls_why);
 }
 
-/* The connect finished: a TLS port starts its handshake, any other is up. */
+/* One address's TLS failed or was refused: counted, and when TLS_ADDR_MAX
+ * have gone the attempt's other addresses are not tried. */
+static void dial_tls_refused(bot_state_t *state, const char *reason) {
+  g_dial.tls_refused++;
+  usnprintf(g_dial.tls_reason, sizeof(g_dial.tls_reason), "%s", reason);
+  dial_drop(state);
+  if (g_dial.tls_refused >= TLS_ADDR_MAX) g_dial.ai = NULL;
+  dial_next(state);
+}
+
+/* The connect finished: a TLS slot starts its handshake, any other is up. */
 static void dial_connected(bot_state_t *state) {
-  if (strcmp(g_dial.ports[g_dial.port_idx], "6697") != 0) {
+  if (g_dial.tlsm.mode == POOL_TLS_OFF) {
     dial_up(state, false);
     return;
   }
   state->ssl_ctx = SSL_CTX_new(TLS_client_method());
   if (state->ssl_ctx) {
-    SSL_CTX_set_verify(state->ssl_ctx, SSL_VERIFY_NONE, NULL); /* checked, not enforced */
+    /* the handshake always completes; verify is enforced after it, before a
+     * byte of IRC is sent (dial_tls_step), so the reason and the names can
+     * be reported either way */
+    SSL_CTX_set_verify(state->ssl_ctx, SSL_VERIFY_NONE, NULL);
     g_dial.have_cas = tls_load_cas(state->ssl_ctx);
   }
   state->ssl = state->ssl_ctx ? SSL_new(state->ssl_ctx) : NULL;
+  bool name_ok = false;
   if (state->ssl) {
     /* the name the certificate must carry: an address literal as an IP SAN,
      * else a host name (sent as SNI too) */
     unsigned char ipbuf[16];
     bool is_ip = inet_pton(AF_INET, g_dial.host, ipbuf) == 1 ||
                  inet_pton(AF_INET6, g_dial.host, ipbuf) == 1;
+    /* a name that could not be set leaves nothing to check the certificate
+     * against: the slot is refused, never dialed unchecked */
     if (is_ip) {
-      X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(state->ssl), g_dial.host);
+      name_ok = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(state->ssl), g_dial.host) == 1;
     } else {
-      SSL_set_tlsext_host_name(state->ssl, g_dial.host);
-      SSL_set1_host(state->ssl, g_dial.host);
+      name_ok = SSL_set_tlsext_host_name(state->ssl, g_dial.host) == 1 &&
+                SSL_set1_host(state->ssl, g_dial.host) == 1;
+      /* a certificate with only a common name (no SAN) does not pass: the
+       * subject is never consulted, as the Rust bot's check does */
+      SSL_set_hostflags(state->ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     }
   }
-  if (!state->ssl || SSL_set_fd(state->ssl, g_dial.fd) != 1) {
+  if (!state->ssl || !name_ok || SSL_set_fd(state->ssl, g_dial.fd) != 1) {
     g_dial.tls = true; /* so dial_drop frees what was made */
-    dial_drop(state);
-    g_dial.ai = NULL; /* as before: a failed TLS port is not tried further */
-    dial_next(state);
+    dial_tls_refused(state, "TLS could not start");
     return;
   }
   g_dial.tls = true;
@@ -934,8 +1090,32 @@ static void dial_tls_step(bot_state_t *state) {
   ERR_clear_error();
   int r = SSL_connect(state->ssl);
   if (r == 1) {
+    tls_verdict_t v;
+    tls_verdict(state, g_dial.have_cas, &v);
+    tls_report(state, g_dial.entry, v.ok ? "tlsok" : v.noca ? "tlsnoca" : "tlsbad", v.reason,
+               v.names);
+    if (g_dial.tlsm.mode == POOL_TLS_VERIFY && !v.ok) {
+      /* verify: refused before NICK/USER; the name's next address, then the
+       * next server */
+      log_message(L_INFO, state,
+                  "[WARN] TLS certificate of %s:%s NOT accepted (%s%s%s%s): tls is verify, so "
+                  "nothing was sent\n",
+                  g_dial.host, g_dial.ports[0] ? g_dial.ports[0] : "", v.reason,
+                  v.names[0] ? "; names: " : "", v.names, "");
+      dial_tls_refused(state, v.reason);
+      return;
+    }
     log_message(L_INFO, state, "[INFO] Secure TLS connection established.\n");
-    tls_check_result(state, g_dial.have_cas);
+    state->irc_tls_verified = v.ok;
+    usnprintf(state->irc_tls_why, sizeof(state->irc_tls_why), "%s", v.reason);
+    if (v.ok)
+      log_message(L_INFO, state, "[INFO] TLS certificate of %s verified.\n", g_dial.host);
+    else
+      log_message(L_INFO, state,
+                  "[WARN] TLS certificate of %s NOT verified (%s%s%s): the link is encrypted, "
+                  "but the server's identity is unchecked%s\n",
+                  g_dial.host, v.reason, v.names[0] ? "; names: " : "", v.names,
+                  g_dial.tlsm.checking ? " (no tls setting yet: checking)" : "");
     dial_up(state, true);
     return;
   }
@@ -944,10 +1124,14 @@ static void dial_tls_step(bot_state_t *state) {
     g_dial.want_read = err == SSL_ERROR_WANT_READ;
     return;
   }
-  log_message(L_INFO, state, "[INFO] SSL handshake failed; not trying further ports.\n");
-  dial_drop(state);
-  g_dial.ai = NULL; /* as before: a failed TLS port is not tried further */
-  dial_next(state);
+  unsigned long ec = ERR_peek_last_error();
+  char why[POOL_TLS_REASON_MAX + 1];
+  usnprintf(why, sizeof(why), "TLS handshake failed%s%s", ec ? ": " : "",
+            ec && ERR_reason_error_string(ec) ? ERR_reason_error_string(ec) : "");
+  log_message(L_INFO, state, "[WARN] %s:%s: %s\n", g_dial.host,
+              g_dial.ports[0] ? g_dial.ports[0] : "", why);
+  tls_report(state, g_dial.entry, "tlserr", why, "");
+  dial_tls_refused(state, why);
 }
 
 /* Up: back to a blocking socket (the reads and writes are as before) and
@@ -973,6 +1157,7 @@ static void dial_up(bot_state_t *state, bool tls) {
     state->irc_tls_why[0] = '\0';
     log_message(L_INFO, state, "[INFO] Insecure connection established.\n");
   }
+  plain_first = !tls; /* the first bytes of a plain link may be a TLS alert */
 
   state->server_fd = sockfd;
   sendq_clear(state); /* new link: empty queue, full burst */
@@ -1013,26 +1198,79 @@ void irc_dial_process(bot_state_t *state, const fd_set *rfds, const fd_set *wfds
 
 /* A step that has not finished in its bound: on to the next address. */
 void irc_dial_tick(bot_state_t *state) {
+  dial_resolve_poll(state);
   int bound = g_dial.tls ? IRC_TLS_TIMEOUT : IRC_DIAL_TIMEOUT;
   if (g_dial.fd < 0 || time(NULL) - g_dial.started <= bound) return;
   log_message(L_INFO, state, g_dial.tls ? "[INFO] TLS handshake timeout after %d seconds.\n"
                                         : "[INFO] Connection timeout after %d seconds.\n",
               bound);
-  if (g_dial.tls) g_dial.ai = NULL; /* a TLS port that stalls, as one that fails */
+  if (g_dial.tls) {
+    /* a handshake that stalls is a failed one: counted, the next address */
+    tls_report(state, g_dial.entry, "tlserr", "TLS handshake timed out", "");
+    dial_tls_refused(state, "TLS handshake timed out");
+    return;
+  }
   dial_drop(state);
   dial_next(state);
 }
 
 bool irc_dialing(const bot_state_t *state) {
   (void)state;
-  return g_dial.fd >= 0;
+  return g_dial.fd >= 0 || g_dial.rid != 0;
 }
 
 /* Give the dial up entirely (a disconnect, a server change, shutdown). */
 void irc_dial_abort(bot_state_t *state) {
   dial_drop(state);
+  bot_resolve_cancel(g_dial.rid); /* a late answer is dropped by its thread */
+  g_dial.rid = 0;
   if (g_dial.res) freeaddrinfo(g_dial.res);
   g_dial.res = g_dial.ai = NULL;
+}
+
+/* The IRC dial's start, moved with the rest by bot_clock_rebase. */
+void irc_client_clock_shift(long long d, time_t now) {
+  if (g_dial.started <= 0) return;
+  g_dial.started = g_dial.started + (time_t)d < 1 ? 1 : g_dial.started + (time_t)d;
+  if (g_dial.started > now) g_dial.started = now;
+}
+
+/* A plain link answered with a TLS alert: the port expects TLS.  Logged,
+ * reported to the hub, the server left for an hour and the next one dialed;
+ * the bot never switches to TLS by itself (the admin sets tls=). */
+static void plain_tls_alert(bot_state_t *state) {
+  int idx = state->irc_server_idx;
+  const char *name = idx >= 0 && idx < state->server_count ? state->server_list[idx] : "server";
+  /* a hub-managed bot cannot set it itself: the hub keeps the record it holds */
+  log_message(L_INFO, state,
+              "[WARN] %s answered a plain connect with a TLS alert: this port expects TLS but "
+              "tls is off; leaving it (%s %s %s)\n", name,
+              state->hub_count > 0 ? "set tls=verify or tls=noverify on the hub: server set"
+                                   : "set tls=verify or tls=noverify with: +server",
+              name, state->hub_count > 0 ? "tls=verify" : "verify");
+  const pool_entry_t *e = pool_entry_of_slot(state, idx);
+  if (e) tls_report(state, e->s.uuid, "tlsneeds", "plain connect answered with a TLS alert", "");
+  /* a setting corrected while the plain connect was in flight (the pool changed
+   * after the dial began): the hold belongs to the old one, so none is set --
+   * the next dial uses the new setting at once */
+  bool same_setting = dial_setting_unchanged(state, idx);
+  if (idx >= 0 && idx < state->server_count && same_setting) {
+    server_block_t *b = &state->server_blocks[idx];
+    b->kind = SB_NEEDS_TLS;
+    b->tls_sig = pool_tls_sig(&g_dial.tlsm);
+    b->strikes = 1;
+    b->until = time(NULL) + NEEDS_TLS_HOLD;
+    usnprintf(b->reason, sizeof(b->reason), "expects TLS");
+  }
+  irc_disconnect(state);
+}
+
+/* A plain link closed before the server sent a byte: only a hint. */
+static void plain_closed_first(bot_state_t *state) {
+  int idx = state->irc_server_idx;
+  log_message(L_INFO, state,
+              "[INFO] %s closed the plain connection without a word: it may be a TLS port\n",
+              idx >= 0 && idx < state->server_count ? state->server_list[idx] : "server");
 }
 
 void irc_handle_read(bot_state_t *state) {
@@ -1069,9 +1307,23 @@ void irc_handle_read(bot_state_t *state) {
                       sizeof(read_buffer) - (size_t)buffer_len - 1);
     if (bytes_read <= 0) {
       if (bytes_read == 0 || (!IO_WOULD_BLOCK(errno) && errno != EINTR)) {
+        bool first = plain_first;
+        plain_first = false;
+        if (first && bytes_read == 0 && !state->irc_attempt_ok)
+          plain_closed_first(state);
         irc_disconnect(state);
       }
       return;
+    }
+    if (plain_first) {
+      plain_first = false;
+      /* a TLS alert record (0x15 0x03 ...) as the first bytes of a plain
+       * connect is the server saying it speaks TLS here */
+      if (bytes_read >= 2 && (unsigned char)read_buffer[buffer_len] == 0x15 &&
+          (unsigned char)read_buffer[buffer_len + 1] == 0x03) {
+        plain_tls_alert(state);
+        return;
+      }
     }
   }
 
@@ -1129,6 +1381,14 @@ void irc_handle_read(bot_state_t *state) {
   read_buffer[buffer_len] = '\0';
 }
 
+/* 2026-12-23 #7: the handshake limits count from the TCP link coming up, not
+ * from the dial's start (a slow name lookup used up the whole budget).  The
+ * connect phase (hub_fd set, not yet connected) is bounded by HUB_DIAL_TIMEOUT
+ * in hub_client_connect. */
+static time_t hub_link_ref(const bot_state_t *state) {
+  return state->hub_link_up_at ? state->hub_link_up_at : state->last_hub_connect_attempt;
+}
+
 void irc_check_status(bot_state_t *state) {
   time_t now = time(NULL);
 
@@ -1148,13 +1408,13 @@ void irc_check_status(bot_state_t *state) {
     }
   } else if (state->hub_count > 0 && state->hub_connected && !state->hub_authenticated &&
              hub_client_awaiting_challenge() &&
-             now - state->last_hub_connect_attempt > HUB_DIAL_TIMEOUT &&
+             now - hub_link_ref(state) > HUB_DIAL_TIMEOUT &&
              !hub_client_data_waiting(state)) {
     log_message(L_INFO, state, "[HUB] No challenge from the hub in %d s — dropping the link\n",
                 HUB_DIAL_TIMEOUT);
     hub_client_disconnect(state);
-  } else if (state->hub_count > 0 && state->hub_fd != -1 && !state->hub_authenticated &&
-             now - state->last_hub_connect_attempt > HUB_AUTH_TIMEOUT &&
+  } else if (state->hub_count > 0 && state->hub_fd != -1 && state->hub_connected &&
+             !state->hub_authenticated && now - hub_link_ref(state) > HUB_AUTH_TIMEOUT &&
              !hub_client_data_waiting(state)) {
     log_message(L_INFO, state, "[HUB] Handshake not finished in %d s — dropping the link\n",
                 HUB_AUTH_TIMEOUT);
